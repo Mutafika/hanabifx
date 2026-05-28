@@ -31,7 +31,7 @@
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
     use block2::RcBlock;
@@ -93,8 +93,16 @@ mod platform {
     /// (block2 only accepts immutable closures); use interior
     /// mutability inside if you need shared state.
     ///
-    /// `screen_h` is the logical-pixel height of the main screen,
-    /// used to flip macOS's bottom-origin mouse Y to top-left-origin.
+    /// `screen_size` is shared state holding the *live* primary-screen
+    /// logical size (`(width, height)`). The Y-flip uses `.1` (height)
+    /// each event to map macOS's bottom-origin cursor Y to the
+    /// top-left-origin coordinate space the fx overlay draws in.
+    /// Sharing the state (rather than capturing a single `f32` once at
+    /// startup) is what lets `main.rs`'s display-change observer keep
+    /// the flip correct after the user reconnects monitors or wakes
+    /// the Mac with a different display layout — otherwise the
+    /// captured height goes stale and particles spawn at a vertical
+    /// offset from the real cursor.
     ///
     /// The `Option<String>` callback arg carries the printable label
     /// for the key that fired (used by the `Typed` particle shape).
@@ -106,7 +114,7 @@ mod platform {
     /// pass `None`. The label is fed straight into the burst spawner
     /// and not stored anywhere else — it lives on the callback's
     /// stack frame and dies with the burst.
-    pub fn start<F>(screen_h: f32, callback: F)
+    pub fn start<F>(screen_size: Arc<Mutex<(f32, f32)>>, callback: F)
     where
         F: Fn(FxTrigger, f32, f32, Option<String>) + Send + Sync + 'static,
     {
@@ -122,11 +130,21 @@ mod platform {
         let block = {
             let state = state.clone();
             let callback = callback.clone();
+            let screen_size = screen_size.clone();
             RcBlock::new(move |event: *mut AnyObject| {
                 if event.is_null() {
                     return;
                 }
                 let ty: u64 = unsafe { msg_send![event, type] };
+                // Read screen height fresh per event so display reconfig
+                // (sleep/wake with different layout, monitor reconnect) is
+                // picked up automatically — no need to re-register the
+                // monitor. Lock-poison is treated as "skip this event"
+                // rather than burning down the input pipeline.
+                let screen_h = match screen_size.lock() {
+                    Ok(g) => g.1,
+                    Err(_) => return,
+                };
                 let (x, y) = unsafe { current_cursor_topleft(screen_h) };
                 match ty {
                     NSEVENT_TYPE_KEY_DOWN => {
@@ -184,9 +202,19 @@ mod platform {
         let local_block = {
             let state = state.clone();
             let callback = callback.clone();
+            let screen_size = screen_size.clone();
             RcBlock::new(move |event: *mut AnyObject| -> *mut AnyObject {
                 if !event.is_null() {
                     let ty: u64 = unsafe { msg_send![event, type] };
+                    // Same per-event read as the global block. On lock
+                    // poison we skip the burst but still pass the event
+                    // through (return it below) so AppKit keeps routing
+                    // input to the focused window — losing fx is far
+                    // less bad than swallowing every click in the modal.
+                    let screen_h = match screen_size.lock() {
+                        Ok(g) => g.1,
+                        Err(_) => return event,
+                    };
                     let (x, y) = unsafe { current_cursor_topleft(screen_h) };
                     match ty {
                         NSEVENT_TYPE_KEY_DOWN => {
@@ -351,7 +379,7 @@ pub enum FxTrigger {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn start<F>(_screen_h: f32, _: F)
+pub fn start<F>(_screen_size: std::sync::Arc<std::sync::Mutex<(f32, f32)>>, _: F)
 where
     F: Fn(FxTrigger, f32, f32, Option<String>) + Send + Sync + 'static,
 {

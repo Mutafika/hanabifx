@@ -61,12 +61,26 @@ fn primary_screen_size() -> (f32, f32) {
 struct HanabiFx {
     fx_state: Arc<Mutex<fx_particle::FxState>>,
     cfg: Arc<Mutex<config::Config>>,
-    screen_size: (f32, f32),
+    /// プライマリディスプレイの論理サイズ。 `Arc<Mutex<...>>` で共有してる
+    /// のは、 macOS のディスプレイ構成変更 (`NSApplicationDidChangeScreen-
+    /// ParametersNotification` — スリープ復帰 / モニタ抜き差し / 解像度変更)
+    /// を `register_display_change_observer` が監視して、 ここの値を生かし
+    /// たまま入れ替えるため。 起動時に 1 回だけキャプチャしてた頃は、
+    /// 復帰後に Y 反転と window 矩形がずれて花火が見当違いの位置に出る
+    /// バグになっていた。 `fx_input_tap::start` も同じ Arc を持っていて、
+    /// 各イベントで `.1` を読み直すことで Y 反転が自動追従する。
+    screen_size: Arc<Mutex<(f32, f32)>>,
     edit_mode: bool,
     active_trigger: Trigger,
     /// Primary window への参照。 set_window コールバックで埋まる。
     /// `Done` ボタンで primary を 1x1 click-through 化する時に必要。
     primary_window: Option<Arc<winit::window::Window>>,
+    /// `primary_window` と同じ参照を AppKit observer 側にも見せるための
+    /// 共有スロット。 observer は `main()` で `sabitori::run_declarative`
+    /// より前に登録するので、 `set_window` で `primary_window` が埋まる
+    /// よりも早い。 直接フィールドを覗けない都合上、 ここを使って
+    /// 「埋まったら observer も見えるようになる」 経路を作っている。
+    primary_window_slot: Arc<Mutex<Option<Arc<winit::window::Window>>>>,
     /// `--edit` 起動後に「Done」 を押された後の状態。 view() を空 div に
     /// 切り替えて余計な layout コストも避ける。
     settings_hidden: bool,
@@ -116,6 +130,17 @@ impl HanabiFx {
 
     #[cfg(not(target_os = "macos"))]
     fn hide_settings_window(&self) {}
+
+    /// 共有された `screen_size` を 1 回読んで返すヘルパー。 lock 失敗時は
+    /// `primary_screen_size` フォールバック値 (1920x1080) を返す。 ロックは
+    /// メインスレッドからしか触られないので衝突はしないが、 poison だけは
+    /// 念のため握り潰す。
+    fn screen_size_now(&self) -> (f32, f32) {
+        match self.screen_size.lock() {
+            Ok(g) => *g,
+            Err(_) => (1920.0, 1080.0),
+        }
+    }
 
     fn persist_config(&self) {
         let snapshot = match self.cfg.lock() {
@@ -173,9 +198,10 @@ impl HanabiFx {
                 }
             })
             .collect();
+        let (sw, sh) = self.screen_size_now();
         div()
-            .w(Px(self.screen_size.0))
-            .h(Px(self.screen_size.1))
+            .w(Px(sw))
+            .h(Px(sh))
             .children(particles)
     }
 }
@@ -189,7 +215,7 @@ impl DeclarativeApp for HanabiFx {
         if self.edit_mode {
             settings_ui::panel_size()
         } else {
-            self.screen_size
+            self.screen_size_now()
         }
     }
 
@@ -198,10 +224,8 @@ impl DeclarativeApp for HanabiFx {
             // 画面中央に置く。 fx の live preview は cursor 周りに散るので、
             // パネル自体に隠れる範囲は妥協してもらう前提。
             let (pw, ph) = settings_ui::panel_size();
-            Some((
-                (self.screen_size.0 - pw) * 0.5,
-                (self.screen_size.1 - ph) * 0.5,
-            ))
+            let (sw, sh) = self.screen_size_now();
+            Some(((sw - pw) * 0.5, (sh - ph) * 0.5))
         } else {
             Some((0.0, 0.0))
         }
@@ -244,7 +268,13 @@ impl DeclarativeApp for HanabiFx {
             vec![ExtraWindow {
                 key: "fx".to_string(),
                 title: "hanabifx-fx".to_string(),
-                size: self.screen_size,
+                // 起動時点のサイズ。 起動後にディスプレイが変わると、
+                // この extra fx ウィンドウ自体のサイズは追従しない (sabitori
+                // v1 では extra をユーザコードから resize する API が無い)。
+                // ただし `view_for("fx", ...)` が描く中身は `screen_size_now`
+                // を読むので、 実描画レイアウトは新しいサイズに従う。 完全な
+                // 追従は --edit を抜けて起動し直すまでお預け、 という v0 制約。
+                size: self.screen_size_now(),
                 position: Some((0.0, 0.0)),
                 min_size: (1.0, 1.0),
                 transparent: true,
@@ -319,7 +349,13 @@ impl DeclarativeApp for HanabiFx {
     }
 
     fn set_window(&mut self, window: Arc<winit::window::Window>) {
-        self.primary_window = Some(window);
+        self.primary_window = Some(window.clone());
+        // 同じ Arc を observer 側にも見せる。 poison は握り潰す — observer の
+        // ディスプレイ追従が一回スキップされるだけで、 次のディスプレイ変更
+        // 時にまた拾うチャンスがある。
+        if let Ok(mut slot) = self.primary_window_slot.lock() {
+            *slot = Some(window);
+        }
     }
 
     fn lazy_render(&self) -> bool {
@@ -474,6 +510,87 @@ fn set_dock_icon() {
     }
 }
 
+/// `NSApplicationDidChangeScreenParametersNotification` を NSNotificationCenter
+/// に購読して、 ディスプレイ構成 (スリープ復帰 / モニタ抜き差し / 解像度
+/// 変更 / 主モニタ切替) が変わるたびに以下を行う:
+///
+/// 1. `primary_screen_size()` を再取得して共有 `screen_size` を入れ替える。
+///    入力タップの Y 反転は毎イベントこれを読むので即座に新解像度へ追従。
+/// 2. fx オーバーレイのウィンドウ (= 非 `--edit` モードでの primary)
+///    を新しいサイズに resize し、 (0, 0) に再配置する。 これが無いと
+///    NSWindow は古い矩形のまま残り、 中身は描けてるのに画面外
+///    だったり位置がずれて見える。
+///
+/// `--edit` モードでは primary は設定パネル (固定サイズ・中央配置) なので
+/// resize したくない。 ここではフラグを見て primary 操作だけスキップする。
+/// 共有 `screen_size` は更新するので、 fx extra ウィンドウ内の描画レイアウト
+/// は新解像度に揃う (extra ウィンドウ自体のサイズは sabitori v1 では
+/// user code から差し替えられないので、 完全追従は次回起動まで待ち)。
+///
+/// observer の token は永続保持しない。 NSNotificationCenter が block を
+/// 自前で retain するので、 ローカルの `RcBlock` がスコープを抜けても
+/// AppKit 側のコピーは生き続ける。 アプリ終了まで購読し続ける想定なので、
+/// `removeObserver:` を呼ぶ手段は今は要らない。
+#[cfg(target_os = "macos")]
+fn register_display_change_observer(
+    screen_size: Arc<Mutex<(f32, f32)>>,
+    primary_window: Arc<Mutex<Option<Arc<winit::window::Window>>>>,
+    edit_mode: bool,
+) {
+    use block2::RcBlock;
+    use objc2_foundation::NSString;
+    use winit::dpi::{LogicalPosition, LogicalSize};
+
+    let block = RcBlock::new(move |_note: *mut AnyObject| {
+        // mainQueue で呼ばれることを下の addObserver... で指定してるので、
+        // ここはメインスレッド。 NSScreen を触っても安全。
+        let new_size = primary_screen_size();
+        if let Ok(mut g) = screen_size.lock() {
+            *g = new_size;
+        }
+        if edit_mode {
+            // 設定パネルは触らない。 共有 state だけ更新済みなので Y 反転
+            // と fx extra の描画レイアウトはここまでで追従する。
+            return;
+        }
+        let window = match primary_window.lock() {
+            Ok(g) => g.clone(),
+            Err(_) => return,
+        };
+        if let Some(window) = window {
+            // request_inner_size の戻り値 (即時反映できた論理サイズ) は
+            // ここでは見ない — winit が後続の Resized イベントで sabitori
+            // に伝えて surface の reconfigure を走らせるのでそれに任せる。
+            let _ = window.request_inner_size(LogicalSize::new(new_size.0, new_size.1));
+            window.set_outer_position(LogicalPosition::new(0.0, 0.0));
+        }
+    });
+
+    unsafe {
+        let nc_cls = match AnyClass::get("NSNotificationCenter") {
+            Some(c) => c,
+            None => return,
+        };
+        let center: *mut AnyObject = msg_send![nc_cls, defaultCenter];
+        if center.is_null() {
+            return;
+        }
+        let name = NSString::from_str("NSApplicationDidChangeScreenParametersNotification");
+        let queue_cls = match AnyClass::get("NSOperationQueue") {
+            Some(c) => c,
+            None => return,
+        };
+        let main_queue: *mut AnyObject = msg_send![queue_cls, mainQueue];
+        let _token: *mut AnyObject = msg_send![
+            center,
+            addObserverForName: &*name,
+            object: std::ptr::null_mut::<AnyObject>(),
+            queue: main_queue,
+            usingBlock: &*block,
+        ];
+    }
+}
+
 /// `Config::config_path` と同じ場所に書き戻す。 載っているフィールドだけ
 /// pretty toml で出力。
 fn save_config(cfg: &config::Config) -> std::io::Result<()> {
@@ -515,13 +632,33 @@ fn main() {
 
     let cfg = Arc::new(Mutex::new(config::Config::load_or_create()));
     let fx_state = Arc::new(Mutex::new(fx_particle::FxState::default()));
-    let screen_size = primary_screen_size();
+    // 共有 screen_size。 起動後にディスプレイ構成が変わると
+    // `register_display_change_observer` が中身を更新する。 入力タップと
+    // `HanabiFx` の view メソッド群が同じ Arc を持って毎回 lock して読む。
+    let screen_size: Arc<Mutex<(f32, f32)>> = Arc::new(Mutex::new(primary_screen_size()));
+    // Primary window の共有スロット。 `set_window` で埋められる前に
+    // observer 側で参照したいので、 `HanabiFx.primary_window` と二重持ち
+    // するのではなく Arc 経由で両者から見える設計にしている。
+    let primary_window_slot: Arc<Mutex<Option<Arc<winit::window::Window>>>> =
+        Arc::new(Mutex::new(None));
+
+    // ディスプレイ構成変更 (`NSApplicationDidChangeScreenParametersNotification`)
+    // を購読して、 共有 `screen_size` を更新しつつ primary window を
+    // 新しい解像度に合わせて resize / reposition する。 これが無いと
+    // スリープ復帰 / モニタ抜き差し後に Y 反転と window 矩形が起動時の
+    // 古い値で固まり続けて、 花火が縦方向にずれる / 画面外に描かれる
+    // バグになる。
+    #[cfg(target_os = "macos")]
+    register_display_change_observer(
+        screen_size.clone(),
+        primary_window_slot.clone(),
+        edit_mode,
+    );
 
     // 入力タップ。
     let tap_state = fx_state.clone();
     let tap_cfg = cfg.clone();
-    let screen_h = screen_size.1;
-    fx_input_tap::start(screen_h, move |trigger, x, y, typed_label| {
+    fx_input_tap::start(screen_size.clone(), move |trigger, x, y, typed_label| {
         tap_cfg.clear_poison();
         tap_state.clear_poison();
         let snapshot = match tap_cfg.lock() {
@@ -549,6 +686,7 @@ fn main() {
         edit_mode,
         active_trigger: Trigger::Mouse,
         primary_window: None,
+        primary_window_slot,
         settings_hidden: false,
         had_particles_last_frame: false,
     };
