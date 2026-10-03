@@ -2,9 +2,9 @@
 //!
 //! 設定は `~/.config/hanabifx/config.toml` に置く (XDG_CONFIG_HOME 相当)。
 //! ファイルが無ければ Default を書き出して起動する。 編集後の live 反映は
-//! v0 未対応 — 再起動で読み直す。 3D fx (murakumo マテリアル) は本家 matcha
-//! には居るが v0 では 2D に絞ったので FxParams からも 3D フィールドは外して
-//! ある。 v0.1 以降で復活させる時に追加すること。
+//! v0 未対応 — 再起動で読み直す。 各トリガは `render_mode` で 2D 粒子か
+//! 3D (murakumo マテリアル) かを選べる。 3D 用フィールドは matcha の
+//! `[fx]` と同じ名前・既定値なので、 matcha の設定をそのまま移せる。
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -40,6 +40,21 @@ pub struct FxParams {
     /// パレット override。
     #[serde(default)]
     pub palette: FxPalette,
+    /// 2D 粒子か 3D マテリアルか。 トリガごとに独立。
+    #[serde(default)]
+    pub render_mode: FxRenderMode,
+    /// 3D のみ: murakumo `MATERIAL_NAMES` の index (0..=26)、 27 = Boom
+    /// (複合)。 既定 14 = Lightning。
+    #[serde(default = "default_material_index")]
+    pub material_index: u32,
+    /// 3D のみ: burst の alpha 倍率 (0.1..=3.0)。 Bubble / Cloud のような
+    /// 半透明マテリアルを背景に負けないよう持ち上げる用。
+    #[serde(default = "default_opacity_3d")]
+    pub opacity_3d: f32,
+    /// 3D のみ: マテリアルの Hue param (0..=1)。 Hue を持たない
+    /// マテリアルでは無視される。
+    #[serde(default = "default_hue_3d")]
+    pub hue_3d: f32,
 }
 
 fn default_count() -> u32 {
@@ -60,6 +75,15 @@ fn default_lifetime() -> f32 {
 fn default_radius() -> f32 {
     6.0
 }
+fn default_material_index() -> u32 {
+    14
+}
+fn default_opacity_3d() -> f32 {
+    1.8
+}
+fn default_hue_3d() -> f32 {
+    0.6
+}
 
 impl Default for FxParams {
     fn default() -> Self {
@@ -73,8 +97,20 @@ impl Default for FxParams {
             twinkle: false,
             shape: FxShape::default(),
             palette: FxPalette::default(),
+            render_mode: FxRenderMode::default(),
+            material_index: default_material_index(),
+            opacity_3d: default_opacity_3d(),
+            hue_3d: default_hue_3d(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum FxRenderMode {
+    #[default]
+    Particles2D,
+    Effects3D,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -160,6 +196,7 @@ fn default_key_params() -> FxParams {
         twinkle: false,
         shape: FxShape::Typed,
         palette: FxPalette::Rainbow,
+        ..FxParams::default()
     }
 }
 
@@ -272,6 +309,33 @@ mod tests {
 
         let s = toml::to_string_pretty(&cfg).expect("serialize");
         assert!(s.contains("shape = \"typed\""), "{s}");
+    }
+
+    #[test]
+    fn matcha_の_fx_セクションの_3d_項目をそのまま読める() {
+        // matcha の `[fx.mouse]` を移した形。 名前と綴りが一致していること。
+        let cfg: Config = toml::from_str(
+            r#"
+            [mouse]
+            render_mode = "effects3-d"
+            material_index = 27
+            opacity_3d = 2.5
+            hue_3d = 0.1
+            "#,
+        )
+        .expect("deserialize");
+        assert_eq!(cfg.mouse.render_mode, FxRenderMode::Effects3D);
+        assert_eq!(cfg.mouse.material_index, 27);
+        assert_eq!(cfg.mouse.opacity_3d, 2.5);
+        assert_eq!(cfg.mouse.hue_3d, 0.1);
+    }
+
+    #[test]
+    fn 既定は全トリガ_2d() {
+        let cfg = Config::default();
+        for p in [cfg.mouse, cfg.right, cfg.double, cfg.key] {
+            assert_eq!(p.render_mode, FxRenderMode::Particles2D);
+        }
     }
 
     #[test]

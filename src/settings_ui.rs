@@ -8,7 +8,8 @@
 
 use sabitori::{div, text, Color, Element, Px};
 
-use crate::config::{Config, FxPalette, FxParams, FxShape};
+use crate::config::{Config, FxPalette, FxParams, FxRenderMode, FxShape};
+use crate::fx_3d;
 
 /// 現在表示中の trigger タブ。 view 構築側が main 構造体に持つ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +56,7 @@ impl Trigger {
 }
 
 const PANEL_W: f32 = 360.0;
-const PANEL_H: f32 = 560.0;
+const PANEL_H: f32 = 600.0;
 const BG: Color = Color { r: 0.10, g: 0.10, b: 0.12, a: 0.95 };
 const PANEL_BG: Color = Color { r: 0.14, g: 0.14, b: 0.16, a: 1.0 };
 const TEXT: Color = Color { r: 0.92, g: 0.92, b: 0.94, a: 1.0 };
@@ -80,6 +81,12 @@ pub struct ParamSpec {
     decimals: usize,
 }
 
+/// 3D モードでだけ出す数値 param。
+const PARAM_SPECS_3D: [ParamSpec; 2] = [
+    ParamSpec { label: "Opacity", field: "opacity", min: 0.1, max: 3.0, step: 0.1, decimals: 1 },
+    ParamSpec { label: "Hue", field: "hue", min: 0.0, max: 1.0, step: 0.05, decimals: 2 },
+];
+
 /// 表示順 = この配列の順。
 const PARAM_SPECS: [ParamSpec; 6] = [
     ParamSpec { label: "Count", field: "count", min: 1.0, max: 50.0, step: 1.0, decimals: 0 },
@@ -96,7 +103,7 @@ const EDGE_EPSILON: f32 = 1e-3;
 
 impl ParamSpec {
     fn find(field: &str) -> Option<&'static ParamSpec> {
-        PARAM_SPECS.iter().find(|s| s.field == field)
+        PARAM_SPECS.iter().chain(PARAM_SPECS_3D.iter()).find(|s| s.field == field)
     }
 
     fn value(&self, p: &FxParams) -> f32 {
@@ -107,6 +114,8 @@ impl ParamSpec {
             "gravity" => p.gravity,
             "lifetime" => p.lifetime,
             "radius" => p.radius,
+            "opacity" => p.opacity_3d,
+            "hue" => p.hue_3d,
             _ => 0.0,
         }
     }
@@ -126,6 +135,8 @@ impl ParamSpec {
             "gravity" => p.gravity = v,
             "lifetime" => p.lifetime = v,
             "radius" => p.radius = v,
+            "opacity" => p.opacity_3d = v,
+            "hue" => p.hue_3d = v,
             _ => {}
         }
     }
@@ -154,12 +165,37 @@ pub fn view(cfg: &Config, active: Trigger) -> Element {
             toggle_button("enabled", cfg.enabled),
         ]);
 
-    let mut rows: Vec<Element> = PARAM_SPECS
-        .iter()
-        .map(|spec| param_row(spec, p, active))
-        .collect();
-    rows.push(twinkle_row(p.twinkle, active));
-    rows.push(shape_row(p.shape, active));
+    let is_3d = p.render_mode == FxRenderMode::Effects3D;
+    let mut rows: Vec<Element> = vec![enum_row(
+        "Mode",
+        mode_label(p.render_mode),
+        &format!("p-{}-mode", active.id_slug()),
+    )];
+    if is_3d {
+        rows.push(enum_row(
+            "Material",
+            material_label(p.material_index),
+            &format!("p-{}-material", active.id_slug()),
+        ));
+    }
+    // 3D は radius を使わない (unit sphere 固定)。
+    rows.extend(
+        PARAM_SPECS
+            .iter()
+            .filter(|spec| !(is_3d && spec.field == "radius"))
+            .map(|spec| param_row(spec, p, active)),
+    );
+    if is_3d {
+        rows.extend(
+            PARAM_SPECS_3D
+                .iter()
+                .filter(|spec| spec.field != "hue" || fx_3d::material_has_hue(p.material_index))
+                .map(|spec| param_row(spec, p, active)),
+        );
+    } else {
+        rows.push(twinkle_row(p.twinkle, active));
+        rows.push(shape_row(p.shape, active));
+    }
     rows.push(palette_row(p.palette, active));
 
     let footer = div()
@@ -363,6 +399,28 @@ fn shape_label(s: FxShape) -> &'static str {
     }
 }
 
+fn mode_label(m: FxRenderMode) -> &'static str {
+    match m {
+        FxRenderMode::Particles2D => "2D",
+        FxRenderMode::Effects3D => "3D",
+    }
+}
+
+/// murakumo のマテリアル名。 最後の 1 枠は hanabifx 側の複合 Boom。
+fn material_label(idx: u32) -> &'static str {
+    let i = idx as usize;
+    if i == fx_3d::COMBO_BOOM {
+        fx_3d::COMBO_BOOM_NAME
+    } else {
+        murakumo::MATERIAL_NAMES.get(i).copied().unwrap_or("?")
+    }
+}
+
+/// 選べるマテリアル数 (murakumo 全部 + Boom)。
+const MATERIAL_CHOICES: u32 = fx_3d::COMBO_BOOM as u32 + 1;
+
+const MODE_ORDER: [FxRenderMode; 2] = [FxRenderMode::Particles2D, FxRenderMode::Effects3D];
+
 fn palette_label(p: FxPalette) -> &'static str {
     match p {
         FxPalette::Default => "default",
@@ -457,6 +515,13 @@ pub fn handle_click(id: &str, cfg: &mut Config, active: Trigger) -> ClickEffect 
             _ => return ClickEffect::None,
         };
         match field {
+            "mode" => p.render_mode = cycle(&MODE_ORDER, p.render_mode, dir as i32),
+            "material" => {
+                let next = (p.material_index as i32 + dir as i32).rem_euclid(MATERIAL_CHOICES as i32) as u32;
+                p.material_index = next;
+                // マテリアルの物理 (炎は昇る、 岩は落ちる…) に motion を合わせる。
+                fx_3d::apply_material_preset(p, next as usize);
+            }
             "shape" => p.shape = cycle(&SHAPE_ORDER, p.shape, dir as i32),
             "palette" => p.palette = cycle(&PALETTE_ORDER, p.palette, dir as i32),
             _ => match ParamSpec::find(field) {
@@ -597,6 +662,39 @@ mod tests {
     }
 
     #[test]
+    fn mode_は_2d_と_3d_を行き来する() {
+        let mut c = cfg();
+        let _ = handle_click("p-mouse-mode-next", &mut c, Trigger::Mouse);
+        assert_eq!(c.mouse.render_mode, FxRenderMode::Effects3D);
+        let _ = handle_click("p-mouse-mode-next", &mut c, Trigger::Mouse);
+        assert_eq!(c.mouse.render_mode, FxRenderMode::Particles2D);
+    }
+
+    #[test]
+    fn material_は_boom_込みで巡回して_preset_を当てる() {
+        let mut c = cfg();
+        c.mouse.material_index = 0;
+        let _ = handle_click("p-mouse-material-prev", &mut c, Trigger::Mouse);
+        assert_eq!(c.mouse.material_index as usize, fx_3d::COMBO_BOOM, "先頭から prev で Boom へ");
+        assert_eq!(material_label(c.mouse.material_index), "Boom");
+        let _ = handle_click("p-mouse-material-next", &mut c, Trigger::Mouse);
+        assert_eq!(c.mouse.material_index, 0);
+        let (speed, gravity, lifetime) = fx_3d::MATERIAL_PRESETS[0];
+        assert_eq!((c.mouse.speed, c.mouse.gravity, c.mouse.lifetime), (speed, gravity, lifetime));
+    }
+
+    #[test]
+    fn _3d_の数値も範囲で止まる() {
+        let mut c = cfg();
+        for _ in 0..100 {
+            let _ = handle_click("p-mouse-hue-inc", &mut c, Trigger::Mouse);
+            let _ = handle_click("p-mouse-opacity-dec", &mut c, Trigger::Mouse);
+        }
+        assert_eq!(c.mouse.hue_3d, 1.0);
+        assert!((c.mouse.opacity_3d - 0.1).abs() < 1e-4);
+    }
+
+    #[test]
     fn 表示は_count_だけ整数で他は小数1桁() {
         let count = ParamSpec::find("count").unwrap();
         let speed = ParamSpec::find("speed").unwrap();
@@ -607,7 +705,7 @@ mod tests {
 
     #[test]
     fn 全_param_spec_が_view_の行と_handler_の両方から引ける() {
-        for spec in PARAM_SPECS.iter() {
+        for spec in PARAM_SPECS.iter().chain(PARAM_SPECS_3D.iter()) {
             assert!(ParamSpec::find(spec.field).is_some(), "{}", spec.field);
             let mut p = FxParams::default();
             // min/max の内側にある値から 1 段動かせば必ず値が変わる。

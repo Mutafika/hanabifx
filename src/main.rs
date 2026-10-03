@@ -1,21 +1,23 @@
 //! hanabifx — press keys / clicks, get fireworks.
 //!
 //! 全画面の click-through 透明 NSWindow を 1 枚張って、 sabitori で
-//! 2D パーティクルを描く単機能アプリ。 入力は addGlobalMonitorForEventsMatchingMask
-//! で他アプリ宛イベントもフックして burst を spawn する。
+//! 2D パーティクルと 3D マテリアル (murakumo) を描く単機能アプリ。 入力は
+//! addGlobalMonitorForEventsMatchingMask で他アプリ宛イベントもフックして
+//! burst を spawn する。
 //!
-//! `--edit` フラグで起動すると、 primary view を設定パネルに、 fx 全画面を
-//! sabitori の extra window に切り替える。 sabitori v1 の extra は input event
-//! を受け取らないので、 GUI 操作の都合で「クリックを取りたい方」 を primary
-//! にする必要があるため。
+//! fx 全画面は常に sabitori の extra window (`scene_3d = true`) に描く。
+//! 3D を差し込めるのが extra だけなので。 primary は `--edit` なら設定
+//! パネル、 そうでなければ (0, 0) の 1x1 click-through 窓 (event loop を
+//! 回すためだけに居る — 経緯は `hide_settings_window`)。
 //!
-//! v0 スコープ:
-//! - 単一ディスプレイ (primary)。 multi-display は v0.1+
-//! - 2D particle のみ。 3D (murakumo マテリアル) は v0.1+
+//! スコープ:
+//! - 単一ディスプレイ (primary)。 multi-display は未対応
 //! - 設定 GUI: +/- ボタン (drag slider 無し) で各 param を編集、 変更は
 //!   即時 fx 反映 + TOML 永続化
 
 mod config;
+mod fx_3d;
+mod fx_3d_render;
 mod fx_input_tap;
 mod fx_particle;
 mod settings_ui;
@@ -58,6 +60,11 @@ const FRAME_INTERVAL_ACTIVE: std::time::Duration = std::time::Duration::from_mil
 /// 粒子が居ない間の間隔 (≈60Hz)。 どのみち描かないので刻みを緩める。
 const FRAME_INTERVAL_IDLE: std::time::Duration = std::time::Duration::from_millis(16);
 
+/// fx を描く extra window の key。
+const FX_WINDOW_KEY: &str = "fx";
+/// 設定パネルを出さない時の primary window の大きさ (論理 px)。
+const HIDDEN_PRIMARY_SIZE: (f32, f32) = (1.0, 1.0);
+
 /// プライマリ NSScreen の論理サイズ (top-left origin)。 NSScreen が
 /// 存在しないヘッドレス環境では 1920x1080 にフォールバック。
 #[cfg(target_os = "macos")]
@@ -80,6 +87,11 @@ fn primary_screen_size() -> (f32, f32) {
 
 struct HanabiFx {
     fx_state: Arc<Mutex<fx_particle::FxState>>,
+    fx3d_state: Arc<Mutex<fx_3d::Fx3DState>>,
+    /// fx window の GPU。 `setup_extra_scene` で埋まる。
+    gpu: Option<fx_3d_render::GpuHandles>,
+    /// 3D renderer。 最初の 3D burst で初めて作る (2D だけなら一生 None)。
+    renderer_3d: Option<fx_3d_render::Fx3dRenderer>,
     cfg: Arc<Mutex<config::Config>>,
     /// プライマリディスプレイの論理サイズ。 `Arc<Mutex<...>>` で共有してる
     /// のは、 macOS のディスプレイ構成変更 (`NSApplicationDidChangeScreen-
@@ -95,12 +107,10 @@ struct HanabiFx {
     /// Primary window への参照。 set_window コールバックで埋まる。
     /// `Done` ボタンで primary を 1x1 click-through 化する時に必要。
     primary_window: Option<Arc<winit::window::Window>>,
-    /// `primary_window` と同じ参照を AppKit observer 側にも見せるための
+    /// fx extra window を AppKit の display-change observer にも見せるための
     /// 共有スロット。 observer は `main()` で `sabitori::run_declarative`
-    /// より前に登録するので、 `set_window` で `primary_window` が埋まる
-    /// よりも早い。 直接フィールドを覗けない都合上、 ここを使って
-    /// 「埋まったら observer も見えるようになる」 経路を作っている。
-    primary_window_slot: Arc<Mutex<Option<Arc<winit::window::Window>>>>,
+    /// より前に登録するので、 `set_extra_window` で後から埋める。
+    fx_window_slot: Arc<Mutex<Option<Arc<winit::window::Window>>>>,
     /// `--edit` 起動後に「Done」 を押された後の状態。 view() を空 div に
     /// 切り替えて余計な layout コストも避ける。
     settings_hidden: bool,
@@ -148,10 +158,9 @@ impl HanabiFx {
     /// 生きている粒子が 1 つでもあるか。 lock 失敗時は false (毒された
     /// Mutex で描画を回し続けるより止める方が安全)。
     fn particles_alive(&self) -> bool {
-        self.fx_state
-            .lock()
-            .map(|s| !s.particles.is_empty())
-            .unwrap_or(false)
+        let alive_2d = self.fx_state.lock().map(|s| !s.particles.is_empty()).unwrap_or(false);
+        let alive_3d = self.fx3d_state.lock().map(|s| !s.bursts.is_empty()).unwrap_or(false);
+        alive_2d || alive_3d
     }
 
     /// 共有された `screen_size` を 1 回読んで返すヘルパー。 lock 失敗時は
@@ -241,7 +250,7 @@ impl DeclarativeApp for HanabiFx {
         if self.edit_mode {
             settings_ui::panel_size()
         } else {
-            self.screen_size_now()
+            HIDDEN_PRIMARY_SIZE
         }
     }
 
@@ -290,60 +299,83 @@ impl DeclarativeApp for HanabiFx {
     }
 
     fn extra_windows(&self) -> Vec<ExtraWindow> {
-        if self.edit_mode {
-            vec![ExtraWindow {
-                key: "fx".to_string(),
-                title: "hanabifx-fx".to_string(),
-                // 起動時点のサイズ。 起動後にディスプレイが変わると、
-                // この extra fx ウィンドウ自体のサイズは追従しない (sabitori
-                // v1 では extra をユーザコードから resize する API が無い)。
-                // ただし `view_for("fx", ...)` が描く中身は `screen_size_now`
-                // を読むので、 実描画レイアウトは新しいサイズに従う。 完全な
-                // 追従は --edit を抜けて起動し直すまでお預け、 という v0 制約。
-                size: self.screen_size_now(),
-                position: Some((0.0, 0.0)),
-                min_size: (1.0, 1.0),
-                transparent: true,
-                decorations: false,
-                backdrop_blur: None,
-                backdrop_blur_top_strip_height: None,
-                scene_3d: false,
-            }]
-        } else {
-            vec![]
-        }
+        vec![ExtraWindow {
+            key: FX_WINDOW_KEY.to_string(),
+            title: "hanabifx-fx".to_string(),
+            // 起動時点の画面サイズ。 ディスプレイ構成が変わったら
+            // `register_display_change_observer` が `set_extra_window` で
+            // 受け取った実 window を resize する。
+            size: self.screen_size_now(),
+            position: Some((0.0, 0.0)),
+            min_size: (1.0, 1.0),
+            transparent: true,
+            decorations: false,
+            backdrop_blur: None,
+            backdrop_blur_top_strip_height: None,
+            scene_3d: true,
+        }]
     }
 
     #[cfg(target_os = "macos")]
     fn macos_configure_extra_window(&self, key: &str, window: &winit::window::Window) {
-        if key == "fx" {
+        if key == FX_WINDOW_KEY {
             configure_fx_window(window);
         }
     }
 
     fn view_for(&self, key: &str, _ctx: &ViewContext) -> Element {
-        if key == "fx" {
+        if key == FX_WINDOW_KEY {
             self.fx_overlay_view()
         } else {
             div()
         }
     }
 
-    fn view(&self, _ctx: &ViewContext) -> Element {
-        if self.edit_mode {
-            if self.settings_hidden {
-                // Done 後: primary は 1x1 click-through window として残ってる
-                // (event loop 駆動のためだけに alive)。 view 出力は空でいい。
-                return div();
-            }
-            let cfg = match self.cfg.lock() {
-                Ok(g) => *g,
-                Err(_) => config::Config::default(),
-            };
-            settings_ui::view(&cfg, self.active_trigger)
-        } else {
-            self.fx_overlay_view()
+    fn setup_extra_scene(&mut self, key: &str, ctx: &sabitori::GpuContext) {
+        if key == FX_WINDOW_KEY {
+            self.gpu = Some(fx_3d_render::GpuHandles::from_ctx(ctx));
         }
+    }
+
+    fn on_resize_extra_scene(&mut self, key: &str, ctx: &sabitori::GpuContext) {
+        if key != FX_WINDOW_KEY {
+            return;
+        }
+        self.gpu = Some(fx_3d_render::GpuHandles::from_ctx(ctx));
+        if let Some(r) = self.renderer_3d.as_mut() {
+            r.resize(ctx.surface_width, ctx.surface_height);
+        }
+    }
+
+    fn render_extra_scene(&mut self, key: &str, ctx: &mut sabitori::SceneRenderContext) {
+        if key != FX_WINDOW_KEY {
+            return;
+        }
+        let Ok(state) = self.fx3d_state.lock() else { return };
+        if state.bursts.is_empty() {
+            return;
+        }
+        if self.renderer_3d.is_none() {
+            let Some(gpu) = self.gpu.as_ref() else { return };
+            self.renderer_3d = fx_3d_render::Fx3dRenderer::new(gpu);
+        }
+        let cfg = self.cfg.lock().map(|g| *g).unwrap_or_default();
+        if let Some(r) = self.renderer_3d.as_mut() {
+            r.render(ctx, &state, &cfg);
+        }
+    }
+
+    fn view(&self, _ctx: &ViewContext) -> Element {
+        if !self.edit_mode || self.settings_hidden {
+            // primary は 1x1 click-through 窓 (event loop 駆動のためだけに
+            // alive)。 fx は extra 側が描くので view 出力は空でいい。
+            return div();
+        }
+        let cfg = match self.cfg.lock() {
+            Ok(g) => *g,
+            Err(_) => config::Config::default(),
+        };
+        settings_ui::view(&cfg, self.active_trigger)
     }
 
     fn on_click(&mut self, id: &str) {
@@ -375,11 +407,16 @@ impl DeclarativeApp for HanabiFx {
     }
 
     fn set_window(&mut self, window: Arc<winit::window::Window>) {
-        self.primary_window = Some(window.clone());
-        // 同じ Arc を observer 側にも見せる。 poison は握り潰す — observer の
-        // ディスプレイ追従が一回スキップされるだけで、 次のディスプレイ変更
-        // 時にまた拾うチャンスがある。
-        if let Ok(mut slot) = self.primary_window_slot.lock() {
+        self.primary_window = Some(window);
+    }
+
+    fn set_extra_window(&mut self, key: &str, window: Arc<winit::window::Window>) {
+        if key != FX_WINDOW_KEY {
+            return;
+        }
+        // poison は握り潰す — 今回のディスプレイ追従が効かないだけで、
+        // 入力や描画は止まらない。
+        if let Ok(mut slot) = self.fx_window_slot.lock() {
             *slot = Some(window);
         }
     }
@@ -422,6 +459,9 @@ impl DeclarativeApp for HanabiFx {
 
     fn tick(&mut self, dt: f32) {
         if let Ok(mut s) = self.fx_state.lock() {
+            s.tick(dt);
+        }
+        if let Ok(mut s) = self.fx3d_state.lock() {
             s.tick(dt);
         }
     }
@@ -495,16 +535,13 @@ fn set_dock_icon(mtm: MainThreadMarker) {
 ///
 /// 1. `primary_screen_size()` を再取得して共有 `screen_size` を入れ替える。
 ///    入力タップの Y 反転は毎イベントこれを読むので即座に新解像度へ追従。
-/// 2. fx オーバーレイのウィンドウ (= 非 `--edit` モードでの primary)
-///    を新しいサイズに resize し、 (0, 0) に再配置する。 これが無いと
+/// 2. fx を描く extra window (`--edit` の有無に関係なく常に extra) を
+///    新しいサイズに resize し、 (0, 0) に再配置する。 これが無いと
 ///    NSWindow は古い矩形のまま残り、 中身は描けてるのに画面外
-///    だったり位置がずれて見える。
+///    だったり位置がずれて見える。 3D の surface は winit の Resized →
+///    `on_resize_extra_scene` で作り直される。
 ///
-/// `--edit` モードでは primary は設定パネル (固定サイズ・中央配置) なので
-/// resize したくない。 ここではフラグを見て primary 操作だけスキップする。
-/// 共有 `screen_size` は更新するので、 fx extra ウィンドウ内の描画レイアウト
-/// は新解像度に揃う (extra ウィンドウ自体のサイズは sabitori v1 では
-/// user code から差し替えられないので、 完全追従は次回起動まで待ち)。
+/// primary (1x1 の駆動窓 / 設定パネル) は画面サイズに依存しないので触らない。
 ///
 /// observer の token は永続保持しない。 NSNotificationCenter が block を
 /// 自前で retain するので、 ローカルの `RcBlock` がスコープを抜けても
@@ -513,8 +550,7 @@ fn set_dock_icon(mtm: MainThreadMarker) {
 #[cfg(target_os = "macos")]
 fn register_display_change_observer(
     screen_size: Arc<Mutex<(f32, f32)>>,
-    primary_window: Arc<Mutex<Option<Arc<winit::window::Window>>>>,
-    edit_mode: bool,
+    fx_window: Arc<Mutex<Option<Arc<winit::window::Window>>>>,
 ) {
     use block2::RcBlock;
     use objc2_app_kit::NSApplicationDidChangeScreenParametersNotification;
@@ -529,12 +565,7 @@ fn register_display_change_observer(
         if let Ok(mut g) = screen_size.lock() {
             *g = new_size;
         }
-        if edit_mode {
-            // 設定パネルは触らない。 共有 state だけ更新済みなので Y 反転
-            // と fx extra の描画レイアウトはここまでで追従する。
-            return;
-        }
-        let window = match primary_window.lock() {
+        let window = match fx_window.lock() {
             Ok(g) => g.clone(),
             Err(_) => return,
         };
@@ -600,18 +631,18 @@ fn main() {
 
     let cfg = Arc::new(Mutex::new(config::Config::load_or_create()));
     let fx_state = Arc::new(Mutex::new(fx_particle::FxState::default()));
+    let fx3d_state = Arc::new(Mutex::new(fx_3d::Fx3DState::default()));
     // 共有 screen_size。 起動後にディスプレイ構成が変わると
     // `register_display_change_observer` が中身を更新する。 入力タップと
     // `HanabiFx` の view メソッド群が同じ Arc を持って毎回 lock して読む。
     let screen_size: Arc<Mutex<(f32, f32)>> = Arc::new(Mutex::new(primary_screen_size()));
-    // Primary window の共有スロット。 `set_window` で埋められる前に
-    // observer 側で参照したいので、 `HanabiFx.primary_window` と二重持ち
-    // するのではなく Arc 経由で両者から見える設計にしている。
-    let primary_window_slot: Arc<Mutex<Option<Arc<winit::window::Window>>>> =
+    // fx window の共有スロット。 observer は `run_declarative` より前に
+    // 登録するので、 `set_extra_window` で後から埋まる Arc 経由で見せる。
+    let fx_window_slot: Arc<Mutex<Option<Arc<winit::window::Window>>>> =
         Arc::new(Mutex::new(None));
 
     // ディスプレイ構成変更 (`NSApplicationDidChangeScreenParametersNotification`)
-    // を購読して、 共有 `screen_size` を更新しつつ primary window を
+    // を購読して、 共有 `screen_size` を更新しつつ fx window を
     // 新しい解像度に合わせて resize / reposition する。 これが無いと
     // スリープ復帰 / モニタ抜き差し後に Y 反転と window 矩形が起動時の
     // 古い値で固まり続けて、 花火が縦方向にずれる / 画面外に描かれる
@@ -619,16 +650,17 @@ fn main() {
     #[cfg(target_os = "macos")]
     register_display_change_observer(
         screen_size.clone(),
-        primary_window_slot.clone(),
-        edit_mode,
+        fx_window_slot.clone(),
     );
 
     // 入力タップ。
     let tap_state = fx_state.clone();
+    let tap_state_3d = fx3d_state.clone();
     let tap_cfg = cfg.clone();
     fx_input_tap::start(screen_size.clone(), move |trigger, x, y, typed_label| {
         tap_cfg.clear_poison();
         tap_state.clear_poison();
+        tap_state_3d.clear_poison();
         let snapshot = match tap_cfg.lock() {
             Ok(g) => *g,
             Err(_) => return,
@@ -642,19 +674,31 @@ fn main() {
             fx_input_tap::FxTrigger::MouseDouble => snapshot.double,
             fx_input_tap::FxTrigger::Key => snapshot.key,
         };
-        if let Ok(mut s) = tap_state.lock() {
-            s.burst(x, y, &params, typed_label.as_deref());
+        match params.render_mode {
+            config::FxRenderMode::Particles2D => {
+                if let Ok(mut s) = tap_state.lock() {
+                    s.burst(x, y, &params, typed_label.as_deref());
+                }
+            }
+            config::FxRenderMode::Effects3D => {
+                if let Ok(mut s) = tap_state_3d.lock() {
+                    s.burst(x, y, &params, params.material_index as usize);
+                }
+            }
         }
     });
 
     let app = HanabiFx {
         fx_state,
+        fx3d_state,
+        gpu: None,
+        renderer_3d: None,
         cfg,
         screen_size,
         edit_mode,
         active_trigger: Trigger::Mouse,
         primary_window: None,
-        primary_window_slot,
+        fx_window_slot,
         settings_hidden: false,
         had_particles_last_frame: false,
     };
@@ -670,12 +714,15 @@ mod tests {
     fn app() -> HanabiFx {
         HanabiFx {
             fx_state: Arc::new(Mutex::new(fx_particle::FxState::default())),
+            fx3d_state: Arc::new(Mutex::new(fx_3d::Fx3DState::default())),
+            gpu: None,
+            renderer_3d: None,
             cfg: Arc::new(Mutex::new(config::Config::default())),
             screen_size: Arc::new(Mutex::new((1920.0, 1080.0))),
             edit_mode: false,
             active_trigger: Trigger::Mouse,
             primary_window: None,
-            primary_window_slot: Arc::new(Mutex::new(None)),
+            fx_window_slot: Arc::new(Mutex::new(None)),
             settings_hidden: false,
             had_particles_last_frame: false,
         }
@@ -713,6 +760,28 @@ mod tests {
         a.tick(1.0);
         assert!(a.poll_dirty(), "消えた最初のフレームでクリアを要求");
         assert!(!a.poll_dirty(), "その次のフレームからは静止");
+    }
+
+    #[test]
+    fn _3d_burst_も_is_animating_に数える() {
+        let mut a = app();
+        a.fx3d_state.lock().unwrap().burst(10.0, 10.0, &FxParams { lifetime: 0.5, ..FxParams::default() }, 14);
+        assert!(a.is_animating());
+        assert!(!a.poll_dirty(), "動いている間は is_animating の担当");
+        a.tick(1.0);
+        assert!(!a.is_animating());
+        assert!(a.poll_dirty(), "3D が消えた最初のフレームもクリアを要求");
+    }
+
+    #[test]
+    fn fx_は常に_3d_付き_extra_window_に描く() {
+        // 3D を差し込めるのは extra だけ。 fx-only 起動でも extra を出す。
+        let a = app();
+        let extras = a.extra_windows();
+        assert_eq!(extras.len(), 1);
+        assert_eq!(extras[0].key, FX_WINDOW_KEY);
+        assert!(extras[0].scene_3d);
+        assert_eq!(a.size(), HIDDEN_PRIMARY_SIZE, "primary は 1x1 の駆動用");
     }
 
     #[test]
