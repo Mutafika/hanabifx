@@ -16,7 +16,7 @@ fx 専用のプロセスに分離した。 結果として 120Hz / vsync 整列�
 ## 動作要件
 
 - macOS (Apple Silicon 推奨)
-- Rust 1.81+ (Cargo workspace + edition 2024)
+- Rust 1.85+ (edition 2024 / sabitori の rust-version に追従)
 - Accessibility 権限 (グローバル入力監視のため、 起動時に macOS が要求する)
 
 ## ビルド & 起動
@@ -24,7 +24,9 @@ fx 専用のプロセスに分離した。 結果として 120Hz / vsync 整列�
 ```bash
 git clone https://github.com/Mutafika/hanabifx.git
 cd hanabifx
-cargo run --release
+cargo run --release          # fx オーバーレイだけ常駐
+cargo run --release -- --edit # 設定 GUI を出す
+cargo test                    # 粒子・設定・入力判定のユニットテスト
 ```
 
 初回起動時に `~/.config/hanabifx/config.toml` がデフォルト値で書き出される。
@@ -65,14 +67,22 @@ palette = "rainbow"
 
 ## 依存
 
-- [sabitori](https://github.com/Mutafika/sabitori) — wgpu の declarative UI ランタイム
-- [winit](https://github.com/rust-windowing/winit) / [wgpu](https://github.com/gfx-rs/wgpu) — ウィンドウとレンダラ
-- [objc2](https://github.com/madsmtm/objc2) — NSEvent / NSWindow への Obj-C ブリッジ
+- [sabitori](https://github.com/Mutafika/sabitori) `v0.10.0` — wgpu の declarative UI ランタイム
+  (tag 固定。 branch 追従だと上流の破壊的変更が `cargo update` で降ってくるため)
+- [winit](https://github.com/rust-windowing/winit) 0.30 / [wgpu](https://github.com/gfx-rs/wgpu) 24 — ウィンドウとレンダラ
+- [objc2](https://github.com/madsmtm/objc2) 0.6 / objc2-app-kit 0.3 — NSEvent / NSWindow への型付きブリッジ
+
+配布物の帰属は [THIRD-PARTY-LICENSES.html](./THIRD-PARTY-LICENSES.html) (macOS ターゲットの
+依存のみ、 `cargo about generate about.hbs` で再生成)。 監査は `cargo deny check`。
 
 ## ステータス
 
 v0 段階。 単一ディスプレイ + 2D 粒子のみ。 multi-display / 3D マテリアル
-(murakumo) / 設定 GUI / live config reload は v0.1+ で予定。
+(murakumo) / live config reload は v0.1+ で予定。
+
+粒子 1 個 = sabitori の Element 1 個で描いているので、 同時表示は 512 粒子が上限
+(`fx_particle::PARTICLE_CAP`)。 加算合成もまだ無い — 大幅に増やす / 光を重ねるには
+sabitori 側に instanced particle か blend mode の口が要る。
 
 ## License
 

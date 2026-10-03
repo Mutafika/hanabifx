@@ -18,6 +18,15 @@
 use crate::config::{FxPalette, FxParams, FxShape};
 use sabitori::Color;
 
+/// Hard ceiling on total live particles. Held-key auto-repeat at
+/// `count = 12` × ~30 keyDown/sec = 360 particles/sec; with the
+/// 0.8s default lifetime a normal burst session sits under 300.
+/// 512 leaves headroom for users cranking count + lifetime, but
+/// caps runaway accumulation that could starve the text renderer.
+/// 粒子 1 個 = sabitori の Element 1 個なので、 この上限はそのまま
+/// 1 フレームのレイアウト量の上限でもある。
+pub const PARTICLE_CAP: usize = 512;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShapeKind {
     Disc,
@@ -80,8 +89,8 @@ impl FxState {
     /// in the burst becomes a glyph cycled from that label so a
     /// multi-char key spells itself out across the burst (count = 12
     /// + label = "Enter" → E n t e r E n t e r E n). The label is
-    /// only used here and never stored / logged — it lives on the
-    /// caller's stack frame and dies with the burst.
+    ///   only used here and never stored / logged — it lives on the
+    ///   caller's stack frame and dies with the burst.
     pub fn burst(&mut self, x: f32, y: f32, params: &FxParams, typed_label: Option<&str>) {
         let shape = params.shape;
         // Pre-collect chars so resolve_shape can index in O(1) per
@@ -143,15 +152,9 @@ impl FxState {
         self.particles.retain(|p| p.alive());
     }
 
-    /// Hard ceiling on total live particles. Held-key auto-repeat at
-    /// `count = 12` × ~30 keyDown/sec = 360 particles/sec; with the
-    /// 0.8s default lifetime a normal burst session sits under 300.
-    /// 512 leaves headroom for users cranking count + lifetime, but
-    /// caps runaway accumulation that could starve the text renderer.
-    /// Drops the oldest particles first so the new burst is always
-    /// fully visible.
+    /// 上限は [`PARTICLE_CAP`]。 古い粒子から捨てるので、 新しい burst は
+    /// 必ず全部見える。
     fn enforce_cap(&mut self) {
-        const PARTICLE_CAP: usize = 512;
         if self.particles.len() > PARTICLE_CAP {
             let drop_n = self.particles.len() - PARTICLE_CAP;
             self.particles.drain(0..drop_n);
@@ -247,4 +250,164 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32, a: f32) -> Color {
         _ => (c, 0.0, x),
     };
     Color::new(r + m, g + m, b + m, a)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params(count: u32) -> FxParams {
+        FxParams { count, ..FxParams::default() }
+    }
+
+    #[test]
+    fn burst_は_count_ぶんの粒子を出す() {
+        let mut st = FxState::default();
+        st.burst(10.0, 20.0, &params(12), None);
+        assert_eq!(st.particles.len(), 12);
+        assert!(st.particles.iter().all(|p| p.x == 10.0 && p.y == 20.0));
+    }
+
+    #[test]
+    fn count_0_でも1粒子は出る() {
+        let mut st = FxState::default();
+        st.burst(0.0, 0.0, &params(0), None);
+        assert_eq!(st.particles.len(), 1);
+    }
+
+    #[test]
+    fn spread_0_なら全粒子がほぼ真上を向く() {
+        let mut st = FxState::default();
+        let p = FxParams { spread: 0.0, ..params(20) };
+        st.burst(0.0, 0.0, &p, None);
+        // sabitori の Y は下向き = 上に飛ぶ粒子は vy が負。
+        assert!(st.particles.iter().all(|p| p.vy < 0.0), "全部が上向き");
+    }
+
+    #[test]
+    fn spread_360_なら下向きの粒子も混ざる() {
+        let mut st = FxState::default();
+        st.burst(0.0, 0.0, &FxParams { spread: 360.0, ..params(30) }, None);
+        assert!(st.particles.iter().any(|p| p.vy > 0.0), "円周方向に散る");
+    }
+
+    #[test]
+    fn tick_で重力が乗り位置が動く() {
+        let mut st = FxState::default();
+        st.burst(100.0, 100.0, &FxParams { gravity: 900.0, ..params(1) }, None);
+        let vy0 = st.particles[0].vy;
+        st.tick(0.1);
+        let p = &st.particles[0];
+        assert!((p.vy - (vy0 + 90.0)).abs() < 1e-3, "vy に gravity*dt が乗る");
+        assert!(p.age > 0.0);
+    }
+
+    #[test]
+    fn 寿命を過ぎた粒子は消える() {
+        let mut st = FxState::default();
+        st.burst(0.0, 0.0, &FxParams { lifetime: 0.5, ..params(5) }, None);
+        st.tick(0.4);
+        assert_eq!(st.particles.len(), 5, "まだ生きている");
+        st.tick(0.2);
+        assert!(st.particles.is_empty(), "lifetime 超過で retain 落ち");
+    }
+
+    #[test]
+    fn alpha_は寿命に沿って落ちる() {
+        let mut st = FxState::default();
+        st.burst(0.0, 0.0, &FxParams { lifetime: 1.0, twinkle: false, ..params(1) }, None);
+        let a0 = st.particles[0].alpha();
+        st.tick(0.5);
+        let a1 = st.particles[0].alpha();
+        assert!(a0 > a1, "{a0} > {a1}");
+        assert!((a0 - 1.0).abs() < 1e-6 && (a1 - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn 粒子数は上限で頭打ちになる() {
+        let mut st = FxState::default();
+        for _ in 0..100 {
+            st.burst(0.0, 0.0, &params(50), None);
+        }
+        assert_eq!(st.particles.len(), PARTICLE_CAP);
+    }
+
+    #[test]
+    fn 上限超過では古い粒子から捨てる() {
+        let mut st = FxState::default();
+        // 先に上限まで埋めてから、 見分けの付く半径で新しい burst を撃つ。
+        for _ in 0..20 {
+            st.burst(0.0, 0.0, &params(50), None);
+        }
+        let fresh = FxParams { radius: 17.0, count: 30, ..FxParams::default() };
+        st.burst(0.0, 0.0, &fresh, None);
+        let newest = &st.particles[st.particles.len() - 30..];
+        assert!(newest.iter().all(|p| p.radius > 10.0), "最新 burst は全部残る");
+        assert_eq!(st.particles.len(), PARTICLE_CAP);
+    }
+
+    #[test]
+    fn typed_shape_はラベルの文字を巡回する() {
+        let mut st = FxState::default();
+        let p = FxParams { shape: FxShape::Typed, ..params(5) };
+        st.burst(0.0, 0.0, &p, Some("ab"));
+        let shapes: Vec<ShapeKind> = st.particles.iter().map(|p| p.shape).collect();
+        assert_eq!(
+            shapes,
+            vec![
+                ShapeKind::Glyph('a'),
+                ShapeKind::Glyph('b'),
+                ShapeKind::Glyph('a'),
+                ShapeKind::Glyph('b'),
+                ShapeKind::Glyph('a'),
+            ]
+        );
+    }
+
+    #[test]
+    fn typed_shape_でラベルが無ければ_disc_に落ちる() {
+        // マウスや修飾キー単独のイベントはラベルを持たない。
+        let mut st = FxState::default();
+        let p = FxParams { shape: FxShape::Typed, ..params(3) };
+        st.burst(0.0, 0.0, &p, None);
+        assert!(st.particles.iter().all(|p| p.shape == ShapeKind::Disc));
+    }
+
+    #[test]
+    fn 記号_shape_はグリフ粒子になる() {
+        let mut st = FxState::default();
+        st.burst(0.0, 0.0, &FxParams { shape: FxShape::Star, ..params(2) }, None);
+        assert!(st.particles.iter().all(|p| p.shape == ShapeKind::Glyph('★')));
+    }
+
+    #[test]
+    fn mono_palette_は全粒子が白() {
+        let mut st = FxState::default();
+        st.burst(0.0, 0.0, &FxParams { palette: FxPalette::Mono, ..params(8) }, None);
+        assert!(st
+            .particles
+            .iter()
+            .all(|p| p.color.r == 1.0 && p.color.g == 1.0 && p.color.b == 1.0));
+    }
+
+    #[test]
+    fn rainbow_palette_は粒子ごとに色が変わる() {
+        let mut st = FxState::default();
+        st.burst(0.0, 0.0, &FxParams { palette: FxPalette::Rainbow, ..params(6) }, None);
+        let first = st.particles[0].color;
+        assert!(st.particles.iter().any(|p| p.color.r != first.r || p.color.g != first.g));
+    }
+
+    #[test]
+    fn 連続した_burst_は同じ形にならない() {
+        // LCG の seed が進むので、 同じ params でも速度分布がずれる。
+        let mut st = FxState::default();
+        st.burst(0.0, 0.0, &params(8), None);
+        let first: Vec<f32> = st.particles.iter().map(|p| p.vx).collect();
+        st.particles.clear();
+        st.burst(0.0, 0.0, &params(8), None);
+        let second: Vec<f32> = st.particles.iter().map(|p| p.vx).collect();
+        assert_ne!(first, second);
+    }
 }

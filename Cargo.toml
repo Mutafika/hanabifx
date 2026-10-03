@@ -9,24 +9,33 @@ repository = "https://github.com/Mutafika/hanabifx"
 publish = false
 
 [dependencies]
-sabitori = { git = "https://github.com/Mutafika/sabitori", branch = "main" }
+sabitori = { git = "https://github.com/Mutafika/sabitori", tag = "v0.10.0" }
 winit = "0.30"
 raw-window-handle = "0.6"
-block2 = "0.5"
-objc2 = "0.5"
-objc2-foundation = { version = "0.2", features = [
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = [
     "NSString",
     "NSGeometry",
+    "NSData",
+    "NSNotification",
+    "NSOperation",
+    "block2",
 ] }
-objc2-app-kit = { version = "0.2", features = [
+objc2-app-kit = { version = "0.3", features = [
+    "NSAppearance",
     "NSApplication",
+    "NSColor",
     "NSEvent",
+    "NSImage",
     "NSResponder",
     "NSScreen",
+    "NSWindow",
+    "block2",
 ] }
 serde = { version = "1", features = ["derive"] }
-toml = "0.8"
-dirs = "5"
+toml = "1"
+dirs = "6"
 
 [profile.release]
 strip = "symbols"

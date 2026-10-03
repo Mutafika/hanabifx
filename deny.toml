@@ -22,15 +22,9 @@
 # this list would mean the nix crate, as well as any of its exclusive
 # dependencies not shared by any other crates, would be ignored, as the target
 # list here is effectively saying which targets you are building for.
-targets = [
-    # The triple can be any string, but only the target triples built in to
-    # rustc (as of 1.40) can be checked against actual config expressions
-    #"x86_64-unknown-linux-musl",
-    # You can also specify which target_features you promise are enabled for a
-    # particular target. target_features are currently not validated against
-    # the actual valid features supported by the target architecture.
-    #{ triple = "wasm32-unknown-unknown", features = ["atomics"] },
-]
+# hanabifx は macOS 専用。 Linux (wayland) / Windows 経路だけに現れる依存は
+# 実際にはビルドされないので、 検査対象から外して本当に同梱されるものだけ見る。
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
 # When creating the dependency graph used as the source of truth when checks are
 # executed, this field can be used to prune crates from the graph, removing them
 # from the view of cargo-deny. This is an extremely heavy hammer, as if a crate
@@ -71,6 +65,8 @@ feature-depth = 1
 # output a note when they are encountered.
 ignore = [
     { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained but only used at compile time, pulled transitively via wgpu→metal; no safe upgrade available" },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser は unmaintained だが sabitori のテキスト描画 (cosmic-text → rustybuzz) 経由の推移依存で、 上流に安全な移行先 (skrifa) がまだ無い" },
+    { id = "RUSTSEC-2026-0206", reason = "rustybuzz は unmaintained だが cosmic-text がシェイピングに使っており、 上流が差し替えるまで hanabifx 側で選べない" },
 ]
 # If this is true, then cargo deny will use the git executable to fetch advisory database.
 # If this is false, then it uses a built-in git library.

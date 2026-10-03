@@ -26,13 +26,37 @@ use sabitori::{div, text, BackdropBlur, DeclarativeApp, Element, ExtraWindow, Px
 use settings_ui::Trigger;
 
 #[cfg(target_os = "macos")]
-use objc2::{msg_send, runtime::{AnyClass, AnyObject, Bool}};
+use objc2::{rc::Retained, AnyThread, MainThreadMarker};
 #[cfg(target_os = "macos")]
-use objc2_app_kit::NSScreen;
+use objc2_app_kit::{
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
+    NSApplicationActivationPolicy, NSColor, NSFloatingWindowLevel, NSImage, NSScreen, NSView,
+    NSWindow, NSWindowCollectionBehavior,
+};
 #[cfg(target_os = "macos")]
-use objc2_foundation::MainThreadMarker;
+use objc2_foundation::NSData;
 #[cfg(target_os = "macos")]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+/// オーバーレイ / 設定パネル共通の collection behavior。 全 Space に出し
+/// (CanJoinAllSpaces)、 Space 切り替えで付いて回らず (Stationary)、 ⌘` の
+/// ウィンドウ巡回にも Mission Control にも載せない (IgnoresCycle)。
+#[cfg(target_os = "macos")]
+const OVERLAY_COLLECTION_BEHAVIOR: NSWindowCollectionBehavior =
+    NSWindowCollectionBehavior::CanJoinAllSpaces
+        .union(NSWindowCollectionBehavior::Stationary)
+        .union(NSWindowCollectionBehavior::IgnoresCycle);
+
+/// 設定パネルの window level。 fx オーバーレイ (floating = 3) より上、
+/// menu bar (25) より下。 ユーザーがメニューバーを操作できる高さに留める。
+#[cfg(target_os = "macos")]
+const SETTINGS_WINDOW_LEVEL: isize = NSFloatingWindowLevel + 1;
+
+/// 粒子が飛んでいる間の tick/描画間隔 (≈120Hz)。 ProMotion で native、
+/// 60Hz でも vsync に綺麗に載る。
+const FRAME_INTERVAL_ACTIVE: std::time::Duration = std::time::Duration::from_millis(8);
+/// 粒子が居ない間の間隔 (≈60Hz)。 どのみち描かないので刻みを緩める。
+const FRAME_INTERVAL_IDLE: std::time::Duration = std::time::Duration::from_millis(16);
 
 /// プライマリ NSScreen の論理サイズ (top-left origin)。 NSScreen が
 /// 存在しないヘッドレス環境では 1920x1080 にフォールバック。
@@ -42,15 +66,11 @@ fn primary_screen_size() -> (f32, f32) {
         Some(m) => m,
         None => return (1920.0, 1080.0),
     };
-    unsafe {
-        let screens = NSScreen::screens(mtm);
-        if screens.count() == 0 {
-            return (1920.0, 1080.0);
-        }
-        let primary = screens.objectAtIndex(0);
-        let frame = primary.frame();
-        (frame.size.width as f32, frame.size.height as f32)
-    }
+    let Some(primary) = NSScreen::screens(mtm).firstObject() else {
+        return (1920.0, 1080.0);
+    };
+    let frame = primary.frame();
+    (frame.size.width as f32, frame.size.height as f32)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -93,9 +113,6 @@ struct HanabiFx {
 }
 
 impl HanabiFx {
-    /// 設定変更を TOML に永続化。 失敗してもログだけ吐いて続行 (起動後に
-    /// 書けない理由は通常 permission / disk full 系で、 fatal にしない方が
-    /// アプリとして親切)。
     /// 設定パネル (primary window) を 1x1 click-through window 化して
     /// 「画面の隅に超小さく見えない状態」 で alive にする。
     ///
@@ -128,8 +145,14 @@ impl HanabiFx {
         self.settings_hidden = true;
     }
 
-    #[cfg(not(target_os = "macos"))]
-    fn hide_settings_window(&self) {}
+    /// 生きている粒子が 1 つでもあるか。 lock 失敗時は false (毒された
+    /// Mutex で描画を回し続けるより止める方が安全)。
+    fn particles_alive(&self) -> bool {
+        self.fx_state
+            .lock()
+            .map(|s| !s.particles.is_empty())
+            .unwrap_or(false)
+    }
 
     /// 共有された `screen_size` を 1 回読んで返すヘルパー。 lock 失敗時は
     /// `primary_screen_size` フォールバック値 (1920x1080) を返す。 ロックは
@@ -142,6 +165,9 @@ impl HanabiFx {
         }
     }
 
+    /// 設定変更を TOML に永続化。 失敗してもログだけ吐いて続行 (起動後に
+    /// 書けない理由は通常 permission / disk full 系で、 fatal にしない方が
+    /// アプリとして親切)。
     fn persist_config(&self) {
         let snapshot = match self.cfg.lock() {
             Ok(g) => *g,
@@ -362,19 +388,23 @@ impl DeclarativeApp for HanabiFx {
         true
     }
 
+    /// 粒子が生きている間は毎フレーム動く = sabitori 0.9+ の規約どおり
+    /// `is_animating` で名乗る。 名乗らないと lazy_render がループを park して
+    /// 次の入力まで粒子が止まる。
+    fn is_animating(&self) -> bool {
+        self.particles_alive()
+    }
+
+    /// 粒子が「居る → 全消滅」 の遷移フレームだけ 1 回 true。 消滅した最終
+    /// フレームを描かせて画面をクリアするための口で、 継続的な動きは
+    /// [`Self::is_animating`] 側が持つ。 これを怠ると直前フレームに描いた
+    /// 粒子が wgpu surface に焼き付いたまま残る (mouse 単発クリックで顕在化、
+    /// 連打する keyboard では新粒子が来るので気付きにくい)。
     fn poll_dirty(&mut self) -> bool {
-        let alive = self
-            .fx_state
-            .lock()
-            .map(|s| !s.particles.is_empty())
-            .unwrap_or(false);
-        if alive {
+        if self.particles_alive() {
             self.had_particles_last_frame = true;
-            return true;
+            return false;
         }
-        // 直前フレームに粒子が居て、 今フレームで全部 retain で消えた。
-        // この 1 回だけ true を返して画面をクリアさせる。 これを怠ると
-        // 直前フレームに描いた粒子が wgpu surface に焼き付いたまま残る。
         if self.had_particles_last_frame {
             self.had_particles_last_frame = false;
             return true;
@@ -383,15 +413,10 @@ impl DeclarativeApp for HanabiFx {
     }
 
     fn target_frame_interval(&self) -> std::time::Duration {
-        let alive = self
-            .fx_state
-            .lock()
-            .map(|s| !s.particles.is_empty())
-            .unwrap_or(false);
-        if alive {
-            std::time::Duration::from_millis(8)
+        if self.particles_alive() {
+            FRAME_INTERVAL_ACTIVE
         } else {
-            std::time::Duration::from_millis(16)
+            FRAME_INTERVAL_IDLE
         }
     }
 
@@ -402,112 +427,66 @@ impl DeclarativeApp for HanabiFx {
     }
 }
 
-/// fx オーバーレイ NSWindow: click-through, level 3 floating, all-spaces, 透明。
+/// winit の window handle から NSWindow を取り出す。 AppKit 以外の handle
+/// (ヘッドレス / 他プラットフォーム) と、 まだ window に載っていない view は
+/// `None`。
+#[cfg(target_os = "macos")]
+fn ns_window(window: &winit::window::Window) -> Option<Retained<NSWindow>> {
+    let handle = window.window_handle().ok()?;
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return None;
+    };
+    // SAFETY: winit は AppKit backend で有効な NSView を返す。 メインスレッド
+    // 以外から呼ばれない (呼び出し元は全部 winit のコールバック内)。
+    let view: &NSView = unsafe { appkit.ns_view.cast::<NSView>().as_ref() };
+    view.window()
+}
+
+/// fx オーバーレイ NSWindow: click-through, floating level, all-spaces, 透明。
 #[cfg(target_os = "macos")]
 fn configure_fx_window(window: &winit::window::Window) {
-    let Ok(handle) = window.window_handle() else {
+    let Some(ns_window) = ns_window(window) else {
         return;
     };
-    let appkit = match handle.as_raw() {
-        RawWindowHandle::AppKit(h) => h,
-        _ => return,
-    };
-    let ns_view: *mut AnyObject = appkit.ns_view.as_ptr() as *mut AnyObject;
-    unsafe {
-        let ns_window: *mut AnyObject = msg_send![ns_view, window];
-        if ns_window.is_null() {
-            return;
-        }
-        let _: () = msg_send![ns_window, setIgnoresMouseEvents: Bool::YES];
-        let _: () = msg_send![ns_window, setLevel: 3_i64];
-        let cb: u64 = (1 << 0) | (1 << 4) | (1 << 6);
-        let _: () = msg_send![ns_window, setCollectionBehavior: cb];
-        let _: () = msg_send![ns_window, setHasShadow: Bool::NO];
-        let _: () = msg_send![ns_window, setMovable: Bool::NO];
-        let _: () = msg_send![ns_window, setMovableByWindowBackground: Bool::NO];
-        let _: () = msg_send![ns_window, setOpaque: Bool::NO];
-        let color_cls = AnyClass::get("NSColor").expect("NSColor");
-        let clear: *mut AnyObject = msg_send![color_cls, clearColor];
-        let _: () = msg_send![ns_window, setBackgroundColor: clear];
-    }
+    ns_window.setIgnoresMouseEvents(true);
+    ns_window.setLevel(NSFloatingWindowLevel);
+    ns_window.setCollectionBehavior(OVERLAY_COLLECTION_BEHAVIOR);
+    ns_window.setHasShadow(false);
+    ns_window.setMovable(false);
+    ns_window.setMovableByWindowBackground(false);
+    ns_window.setOpaque(false);
+    ns_window.setBackgroundColor(Some(&NSColor::clearColor()));
 }
 
 /// 設定パネル NSWindow: 通常の floating panel、 mouse 受け取る、 dark appearance。
 #[cfg(target_os = "macos")]
 fn configure_settings_window(window: &winit::window::Window) {
-    let Ok(handle) = window.window_handle() else {
+    let Some(ns_window) = ns_window(window) else {
         return;
     };
-    let appkit = match handle.as_raw() {
-        RawWindowHandle::AppKit(h) => h,
-        _ => return,
-    };
-    let ns_view: *mut AnyObject = appkit.ns_view.as_ptr() as *mut AnyObject;
-    unsafe {
-        let ns_window: *mut AnyObject = msg_send![ns_view, window];
-        if ns_window.is_null() {
-            return;
-        }
-        // floating window level (3) より上、 menu bar (25) より下に置く。
-        // ユーザーがメニューバーから操作したい時のために 25 ではなく 4 にする。
-        let _: () = msg_send![ns_window, setLevel: 4_i64];
-        // canJoinAllSpaces | stationary。 Mission Control に出てしまわない
-        // ように ignoresCycle も加える。
-        let cb: u64 = (1 << 0) | (1 << 4) | (1 << 6);
-        let _: () = msg_send![ns_window, setCollectionBehavior: cb];
-        let _: () = msg_send![ns_window, setAcceptsMouseMovedEvents: Bool::YES];
-        let _: () = msg_send![ns_window, setHidesOnDeactivate: Bool::NO];
-        // ダーク見た目。
-        if let Some(appearance_cls) = AnyClass::get("NSAppearance") {
-            use objc2_foundation::NSString;
-            let name = NSString::from_str("NSAppearanceNameDarkAqua");
-            let appearance: *mut AnyObject = msg_send![
-                appearance_cls,
-                appearanceNamed: &*name
-            ];
-            if !appearance.is_null() {
-                let _: () = msg_send![ns_window, setAppearance: appearance];
-            }
-        }
+    ns_window.setLevel(SETTINGS_WINDOW_LEVEL);
+    ns_window.setCollectionBehavior(OVERLAY_COLLECTION_BEHAVIOR);
+    ns_window.setAcceptsMouseMovedEvents(true);
+    ns_window.setHidesOnDeactivate(false);
+    // SAFETY: AppKit の定数文字列を読むだけ。
+    let dark = unsafe { NSAppearanceNameDarkAqua };
+    if let Some(appearance) = NSAppearance::appearanceNamed(dark) {
+        ns_window.setAppearance(Some(&appearance));
     }
 }
 
 /// バイナリ埋め込みの `hanabifx.icns` を `NSApplication.setApplicationIconImage:`
 /// に渡して dock icon にする。 Accessory policy 下では dock icon 自体が出ない
-/// のでこの呼び出しは noop に近い。 失敗 (NSImage init 失敗等) は黙って
-/// スキップ。
+/// のでこの呼び出しは noop に近い。 失敗 (NSImage init 失敗等) は黙ってスキップ。
 #[cfg(target_os = "macos")]
-fn set_dock_icon() {
+fn set_dock_icon(mtm: MainThreadMarker) {
     const ICON_BYTES: &[u8] = include_bytes!("../assets/icon/hanabifx.icns");
-    unsafe {
-        let ns_data_cls = match AnyClass::get("NSData") {
-            Some(c) => c,
-            None => return,
-        };
-        let data: *mut AnyObject = msg_send![
-            ns_data_cls,
-            dataWithBytes: ICON_BYTES.as_ptr() as *const std::ffi::c_void,
-            length: ICON_BYTES.len(),
-        ];
-        if data.is_null() {
-            return;
-        }
-        let ns_image_cls = match AnyClass::get("NSImage") {
-            Some(c) => c,
-            None => return,
-        };
-        let img_alloc: *mut AnyObject = msg_send![ns_image_cls, alloc];
-        let image: *mut AnyObject = msg_send![img_alloc, initWithData: data];
-        if image.is_null() {
-            return;
-        }
-        let ns_app_cls = match AnyClass::get("NSApplication") {
-            Some(c) => c,
-            None => return,
-        };
-        let app: *mut AnyObject = msg_send![ns_app_cls, sharedApplication];
-        let _: () = msg_send![app, setApplicationIconImage: image];
-    }
+    let data = NSData::with_bytes(ICON_BYTES);
+    let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
+        return;
+    };
+    // SAFETY: メインスレッド (mtm 保持) から、 有効な NSImage を渡している。
+    unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image)) };
 }
 
 /// `NSApplicationDidChangeScreenParametersNotification` を NSNotificationCenter
@@ -538,10 +517,12 @@ fn register_display_change_observer(
     edit_mode: bool,
 ) {
     use block2::RcBlock;
-    use objc2_foundation::NSString;
+    use objc2_app_kit::NSApplicationDidChangeScreenParametersNotification;
+    use objc2_foundation::{NSNotification, NSNotificationCenter, NSOperationQueue};
+    use std::ptr::NonNull;
     use winit::dpi::{LogicalPosition, LogicalSize};
 
-    let block = RcBlock::new(move |_note: *mut AnyObject| {
+    let block = RcBlock::new(move |_note: NonNull<NSNotification>| {
         // mainQueue で呼ばれることを下の addObserver... で指定してるので、
         // ここはメインスレッド。 NSScreen を触っても安全。
         let new_size = primary_screen_size();
@@ -566,29 +547,18 @@ fn register_display_change_observer(
         }
     });
 
-    unsafe {
-        let nc_cls = match AnyClass::get("NSNotificationCenter") {
-            Some(c) => c,
-            None => return,
-        };
-        let center: *mut AnyObject = msg_send![nc_cls, defaultCenter];
-        if center.is_null() {
-            return;
-        }
-        let name = NSString::from_str("NSApplicationDidChangeScreenParametersNotification");
-        let queue_cls = match AnyClass::get("NSOperationQueue") {
-            Some(c) => c,
-            None => return,
-        };
-        let main_queue: *mut AnyObject = msg_send![queue_cls, mainQueue];
-        let _token: *mut AnyObject = msg_send![
-            center,
-            addObserverForName: &*name,
-            object: std::ptr::null_mut::<AnyObject>(),
-            queue: main_queue,
-            usingBlock: &*block,
-        ];
-    }
+    let center = NSNotificationCenter::defaultCenter();
+    // SAFETY: AppKit の extern static を読むだけ。 block は main queue で
+    // 呼ばれ、 引数の NSNotification は使わない。 返る token は捨てる
+    // (購読はプロセス寿命、 NSNotificationCenter が block を retain する)。
+    let _token = unsafe {
+        center.addObserverForName_object_queue_usingBlock(
+            Some(NSApplicationDidChangeScreenParametersNotification),
+            None,
+            Some(&NSOperationQueue::mainQueue()),
+            &block,
+        )
+    };
 }
 
 /// `Config::config_path` と同じ場所に書き戻す。 載っているフィールドだけ
@@ -601,8 +571,7 @@ fn save_config(cfg: &config::Config) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let serialized = toml::to_string_pretty(cfg)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    let serialized = toml::to_string_pretty(cfg).map_err(std::io::Error::other)?;
     std::fs::write(path, serialized)
 }
 
@@ -613,21 +582,20 @@ fn main() {
     // 出し、 アプリ切替対象にする (キー入力受け付けに必要)。 fx-only モードでは
     // Accessory にして dock icon を隠す。
     #[cfg(target_os = "macos")]
-    {
-        use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-        if let Some(mtm) = MainThreadMarker::new() {
-            let app = NSApplication::sharedApplication(mtm);
-            let policy = if edit_mode {
-                NSApplicationActivationPolicy::Regular
-            } else {
-                NSApplicationActivationPolicy::Accessory
-            };
-            app.setActivationPolicy(policy);
+    if let Some(mtm) = MainThreadMarker::new() {
+        let app = NSApplication::sharedApplication(mtm);
+        let policy = if edit_mode {
+            NSApplicationActivationPolicy::Regular
+        } else {
+            NSApplicationActivationPolicy::Accessory
+        };
+        app.setActivationPolicy(policy);
+        // dock icon のセットは edit モードだけ。 Accessory では dock に何も
+        // 出ないのに icns (1.3MB / 複数解像度) を NSImage が展開してしまい、
+        // 常駐側で CG image に 8MB 積む + ImageIO 一式をロードするだけになる。
+        if edit_mode {
+            set_dock_icon(mtm);
         }
-        // バイナリに icns を埋め込んで dock icon にセット。 fx-only (Accessory)
-        // では dock icon が出ないので実質 edit モード用。 NSImage は icns
-        // フォーマットを native に解せる。
-        set_dock_icon();
     }
 
     let cfg = Arc::new(Mutex::new(config::Config::load_or_create()));
@@ -691,4 +659,67 @@ fn main() {
         had_particles_last_frame: false,
     };
     sabitori::run_declarative(app);
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::FxParams;
+
+    fn app() -> HanabiFx {
+        HanabiFx {
+            fx_state: Arc::new(Mutex::new(fx_particle::FxState::default())),
+            cfg: Arc::new(Mutex::new(config::Config::default())),
+            screen_size: Arc::new(Mutex::new((1920.0, 1080.0))),
+            edit_mode: false,
+            active_trigger: Trigger::Mouse,
+            primary_window: None,
+            primary_window_slot: Arc::new(Mutex::new(None)),
+            settings_hidden: false,
+            had_particles_last_frame: false,
+        }
+    }
+
+    fn burst(app: &HanabiFx, lifetime: f32) {
+        app.fx_state.lock().unwrap().burst(
+            10.0,
+            10.0,
+            &FxParams { lifetime, count: 4, ..FxParams::default() },
+            None,
+        );
+    }
+
+    #[test]
+    fn 粒子が飛んでいる間は_is_animating_を名乗る() {
+        // sabitori 0.9+ は「連続して動くもの」 を is_animating で見る。
+        // 名乗らないと lazy_render がループを park して、 次の入力まで
+        // 粒子が止まったままになる。
+        let mut a = app();
+        assert!(!a.is_animating(), "粒子が居なければ静止");
+        burst(&a, 1.0);
+        assert!(a.is_animating());
+        a.tick(2.0);
+        assert!(!a.is_animating(), "寿命切れで静止に戻る");
+    }
+
+    #[test]
+    fn 全消滅した最初のフレームだけ_poll_dirty_が立つ() {
+        // 消滅フレームを 1 回描かせないと、 最後に描いた粒子が wgpu surface に
+        // 焼き付いたまま残る (単発クリックで顕在化したバグ)。
+        let mut a = app();
+        burst(&a, 0.5);
+        assert!(!a.poll_dirty(), "動いている間は is_animating の担当");
+        a.tick(1.0);
+        assert!(a.poll_dirty(), "消えた最初のフレームでクリアを要求");
+        assert!(!a.poll_dirty(), "その次のフレームからは静止");
+    }
+
+    #[test]
+    fn 刻みは粒子の有無で切り替わる() {
+        let a = app();
+        assert_eq!(a.target_frame_interval(), FRAME_INTERVAL_IDLE);
+        burst(&a, 1.0);
+        assert_eq!(a.target_frame_interval(), FRAME_INTERVAL_ACTIVE);
+    }
 }

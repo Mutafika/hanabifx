@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 /// トリガ別 motion + shape + palette。 各トリガが独立な FxParams を持つので
 /// 「クリックは Mono の Disc、 キーは Rainbow の Typed」 のように混在可能。
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct FxParams {
     /// 1 burst あたりの粒子数。 1..=50。
     #[serde(default = "default_count")]
@@ -110,15 +110,15 @@ pub enum FxPalette {
 
 /// トップレベル設定。 4 つのトリガ (mouse / right / double / key) が
 /// それぞれ独立な FxParams を持つ。
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
     pub mouse: FxParams,
-    #[serde(default)]
+    #[serde(default = "default_right_params")]
     pub right: FxParams,
-    #[serde(default)]
+    #[serde(default = "default_double_params")]
     pub double: FxParams,
     #[serde(default = "default_key_params")]
     pub key: FxParams,
@@ -126,6 +126,25 @@ pub struct Config {
 
 fn default_true() -> bool {
     true
+}
+
+/// 右クリック用デフォルト: motion は左クリックと同じで palette だけ neon。
+fn default_right_params() -> FxParams {
+    FxParams {
+        palette: FxPalette::Neon,
+        ..FxParams::default()
+    }
+}
+
+/// ダブルクリック用デフォルト: 単発より派手に (数・初速・粒を増やして twinkle)。
+fn default_double_params() -> FxParams {
+    FxParams {
+        count: 20,
+        speed: 500.0,
+        radius: 8.0,
+        twinkle: true,
+        ..FxParams::default()
+    }
 }
 
 /// Key 用デフォルト: Typed + Rainbow + spread 60° で 「押した字が花火状に散る」 が
@@ -147,19 +166,10 @@ fn default_key_params() -> FxParams {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: default_true(),
             mouse: FxParams::default(),
-            right: FxParams {
-                palette: FxPalette::Neon,
-                ..FxParams::default()
-            },
-            double: FxParams {
-                count: 20,
-                speed: 500.0,
-                radius: 8.0,
-                twinkle: true,
-                ..FxParams::default()
-            },
+            right: default_right_params(),
+            double: default_double_params(),
             key: default_key_params(),
         }
     }
@@ -196,5 +206,80 @@ impl Config {
             .unwrap_or_else(|| PathBuf::from("."))
             .join("hanabifx")
             .join("config.toml")
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn デフォルトは_toml_往復で変わらない() {
+        let cfg = Config::default();
+        let s = toml::to_string_pretty(&cfg).expect("serialize");
+        let back: Config = toml::from_str(&s).expect("deserialize");
+        assert_eq!(cfg, back);
+    }
+
+    #[test]
+    fn 空の_toml_はデフォルトになる() {
+        let cfg: Config = toml::from_str("").expect("deserialize");
+        assert_eq!(cfg, Config::default());
+    }
+
+    #[test]
+    fn セクションを省いた_toml_は_トリガ固有の既定で埋まる() {
+        // `#[serde(default)]` を素で使うと right/double が 「共通の既定」 に
+        // 落ちて、 初回書き出しの内容と食い違う。
+        let cfg: Config = toml::from_str("enabled = true").expect("deserialize");
+        assert_eq!(cfg, Config::default());
+        assert_eq!(cfg.right.palette, FxPalette::Neon);
+        assert_eq!(cfg.double.count, 20);
+        assert!(cfg.double.twinkle);
+    }
+
+    #[test]
+    fn 一部だけ書いた_toml_は残りがデフォルトで埋まる() {
+        // ユーザーが手で書く config.toml は大抵こういう形 — 触った所だけ。
+        let cfg: Config = toml::from_str(
+            r#"
+            [mouse]
+            count = 30
+            palette = "neon"
+            "#,
+        )
+        .expect("deserialize");
+        assert_eq!(cfg.mouse.count, 30);
+        assert_eq!(cfg.mouse.palette, FxPalette::Neon);
+        assert_eq!(cfg.mouse.speed, default_speed(), "書かれていない項目は既定値");
+        assert!(cfg.enabled, "トップレベルの既定も効く");
+        assert_eq!(cfg.key, default_key_params(), "書かれていない trigger 丸ごと既定");
+    }
+
+    #[test]
+    fn enum_は_kebab_case_で読み書きする() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [key]
+            shape = "typed"
+            palette = "rainbow"
+            "#,
+        )
+        .expect("deserialize");
+        assert_eq!(cfg.key.shape, FxShape::Typed);
+        assert_eq!(cfg.key.palette, FxPalette::Rainbow);
+
+        let s = toml::to_string_pretty(&cfg).expect("serialize");
+        assert!(s.contains("shape = \"typed\""), "{s}");
+    }
+
+    #[test]
+    fn トリガごとに既定が違う() {
+        let cfg = Config::default();
+        assert_eq!(cfg.right.palette, FxPalette::Neon);
+        assert!(cfg.double.twinkle);
+        assert_eq!(cfg.key.shape, FxShape::Typed);
+        assert_eq!(cfg.mouse.shape, FxShape::Default);
     }
 }

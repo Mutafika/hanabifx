@@ -1,3 +1,7 @@
+# hanabifx は macOS 専用アプリ (他プラットフォームのコードは全部スタブ)。
+# 実際に同梱されるバイナリの依存だけを帰属対象にする。
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+
 accepted = [
     "MIT",
     "Apache-2.0",
