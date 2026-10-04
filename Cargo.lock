@@ -1436,6 +1436,7 @@ dependencies = [
 [[package]]
 name = "murakumo"
 version = "0.1.0"
+source = "git+https://github.com/Mutafika/murakumo#3abe563f5f8baeeab49568af5ed27b60bce5bd1d"
 dependencies = [
  "bytemuck",
  "glam",
@@ -2741,16 +2742,27 @@ dependencies = [
 
 [[package]]
 name = "seimei"
-version = "0.3.17"
+version = "0.3.20"
+source = "git+https://github.com/Mutafika/seimei?tag=v0.3.20#41f6c4a4ce59b397b98f46e6d9599fb6ef18491e"
 dependencies = [
  "bytemuck",
  "glam",
  "half",
+ "seimei-math",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
  "tracing",
  "wgpu",
+]
+
+[[package]]
+name = "seimei-math"
+version = "0.3.20"
+source = "git+https://github.com/Mutafika/seimei?tag=v0.3.20#41f6c4a4ce59b397b98f46e6d9599fb6ef18491e"
+dependencies = [
+ "glam",
+ "serde",
 ]
 
 [[package]]

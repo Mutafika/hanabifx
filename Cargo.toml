@@ -38,7 +38,7 @@ toml = "1"
 dirs = "6"
 # 3D fx (murakumo マテリアル)。 matcha と同じ組み合わせ — sabitori の
 # wgpu 24 に揃える必要があるので wgpu も直に固定する。
-seimei = { git = "https://github.com/Mutafika/seimei", version = "0.3", default-features = false }
+seimei = { git = "https://github.com/Mutafika/seimei", tag = "v0.3.20", default-features = false }
 murakumo = { git = "https://github.com/Mutafika/murakumo", version = "0.1" }
 wgpu = "24"
 glam = "0.29"
@@ -46,12 +46,3 @@ bytemuck = { version = "1", features = ["derive"] }
 
 [profile.release]
 strip = "symbols"
-
-# matcha と同じく、 3D fx は手元の seimei / murakumo を使う。 murakumo の
-# fx 用 shader 拡張 (per-instance time など) は `deps/seimei-0.3` ブランチに
-# あって main 未反映のため。 上流に入ったらこのブロックは消してよい。
-[patch."https://github.com/Mutafika/seimei"]
-seimei = { path = "../seimei" }
-
-[patch."https://github.com/Mutafika/murakumo"]
-murakumo = { path = "../murakumo/crates/murakumo" }
