@@ -306,6 +306,9 @@ impl Fx3DState {
     }
 }
 
+/// murakumo `MATERIAL_NAMES` 上の Bubble。 key トリガの既定マテリアル。
+pub const MATERIAL_BUBBLE: u32 = 0;
+
 /// Per-material physics preset — each entry is
 /// `(speed, gravity, lifetime)` in the same units the `FxParams`
 /// sliders use (px/s, px/s², s). Index matches murakumo's

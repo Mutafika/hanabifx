@@ -5,7 +5,9 @@
 タイピング中の画面が「無反応」 で退屈なのを直すために作った。 透明な
 全画面 NSWindow を 1 枚だけ張って、 グローバル NSEvent モニタで
 キーボード / マウス入力を拾い、 カーソル位置から sabitori 描画の粒子が
-散る。 入力イベント本体は全部捨てるので keylogger にはならない。
+散る。 入力は保存も送信もしない。 ただし shape を `typed` にした時だけ、
+押したキーの文字を 1 文字ずつ粒子として画面に描く (既定では off。
+パスワードや画面共有中の打鍵が映るので、 使うかは自分で選ぶ)。
 
 [matcha](https://github.com/Mugendesk/matcha) の fx 機能を独立アプリとして
 切り出したもの。 matcha は menu bar / dock / launcher と event loop を
@@ -29,12 +31,12 @@ cargo run --release -- --edit # 設定 GUI を出す
 cargo test                    # 粒子・設定・入力判定のユニットテスト
 ```
 
-初回起動時に `~/.config/hanabifx/config.toml` がデフォルト値で書き出される。
+初回起動時に `~/Library/Application Support/hanabifx/config.toml` がデフォルト値で書き出される。
 編集後の live 反映は v0 では未対応 — 再起動で読み直す。
 
 ## 設定
 
-`~/.config/hanabifx/config.toml`:
+`~/Library/Application Support/hanabifx/config.toml`:
 
 ```toml
 enabled = true
@@ -57,10 +59,11 @@ palette = "default"   # default / mono / pastel / neon / rainbow
 # 既定: count 20、 speed 500、 radius 8、 twinkle true
 
 [key]     # キー入力
-# 既定: shape "typed"、 palette "rainbow"、 spread 60° で押した文字が花火状に散る
+# 既定: 3D の Bubble (material_index 0) が浮かんで消える
 count = 10
-shape = "typed"
-palette = "rainbow"
+render_mode = "effects3-d"   # particles2-d / effects3-d
+material_index = 0           # murakumo のマテリアル番号 (0 = Bubble)
+# shape = "typed"            # 2D で押した文字を散らす (打鍵内容が画面に映る)
 ```
 
 トリガごとの完全な FxParams は [`src/config.rs`](./src/config.rs) を参照。
@@ -77,8 +80,8 @@ palette = "rainbow"
 
 ## ステータス
 
-v0 段階。 単一ディスプレイ + 2D 粒子のみ。 multi-display / 3D マテリアル
-(murakumo) / live config reload は v0.1+ で予定。
+v0 段階。 単一ディスプレイのみ。 2D 粒子と 3D マテリアル (murakumo) をトリガごとに
+選べる。 multi-display / live config reload は v0.1+ で予定。
 
 粒子 1 個 = sabitori の Element 1 個で描いているので、 同時表示は 512 粒子が上限
 (`fx_particle::PARTICLE_CAP`)。 加算合成もまだ無い — 大幅に増やす / 光を重ねるには

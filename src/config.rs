@@ -1,16 +1,17 @@
 //! hanabifx の永続設定 + 各 fx event の motion/shape/palette。
 //!
-//! 設定は `~/.config/hanabifx/config.toml` に置く (XDG_CONFIG_HOME 相当)。
+//! 設定は `~/Library/Application Support/hanabifx/config.toml` に置く (`dirs::config_dir()`、 macOS ではここ)。
 //! ファイルが無ければ Default を書き出して起動する。 編集後の live 反映は
 //! v0 未対応 — 再起動で読み直す。 各トリガは `render_mode` で 2D 粒子か
 //! 3D (murakumo マテリアル) かを選べる。 3D 用フィールドは matcha の
 //! `[fx]` と同じ名前・既定値なので、 matcha の設定をそのまま移せる。
 
+use crate::fx_3d;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// トリガ別 motion + shape + palette。 各トリガが独立な FxParams を持つので
-/// 「クリックは Mono の Disc、 キーは Rainbow の Typed」 のように混在可能。
+/// 「クリックは Mono の Disc、 キーは 3D の Bubble」 のように混在可能。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct FxParams {
     /// 1 burst あたりの粒子数。 1..=50。
@@ -183,21 +184,20 @@ fn default_double_params() -> FxParams {
     }
 }
 
-/// Key 用デフォルト: Typed + Rainbow + spread 60° で 「押した字が花火状に散る」 が
-/// 出やすい初期値にしてある。 マウスは Default + Default のまま。
+/// Key 用デフォルト: 3D の Bubble。 押した文字を画面に出す Typed は
+/// 打鍵内容 (パスワード等) が映り得るので既定にはせず、 ユーザが選んだ時だけ。
+/// motion は Bubble のマテリアル preset に揃える。
 fn default_key_params() -> FxParams {
-    FxParams {
+    let mut p = FxParams {
         count: 10,
-        speed: 280.0,
         spread: 60.0,
-        gravity: 1000.0,
-        lifetime: 0.9,
         radius: 7.0,
-        twinkle: false,
-        shape: FxShape::Typed,
-        palette: FxPalette::Rainbow,
+        render_mode: FxRenderMode::Effects3D,
+        material_index: fx_3d::MATERIAL_BUBBLE,
         ..FxParams::default()
-    }
+    };
+    fx_3d::apply_material_preset(&mut p, fx_3d::MATERIAL_BUBBLE as usize);
+    p
 }
 
 impl Default for Config {
@@ -213,7 +213,7 @@ impl Default for Config {
 }
 
 impl Config {
-    /// `~/.config/hanabifx/config.toml` を読む。 存在しなければ Default を
+    /// `~/Library/Application Support/hanabifx/config.toml` を読む。 存在しなければ Default を
     /// 書き出してそれを返す。 パース失敗は eprintln してデフォルトに fall back。
     pub fn load_or_create() -> Self {
         let path = Self::config_path();
@@ -331,10 +331,22 @@ mod tests {
     }
 
     #[test]
-    fn 既定は全トリガ_2d() {
+    fn 既定はマウス系が_2d_キーが_3d_bubble() {
+        let cfg = Config::default();
+        for p in [cfg.mouse, cfg.right, cfg.double] {
+            assert_eq!(p.render_mode, FxRenderMode::Particles2D);
+        }
+        assert_eq!(cfg.key.render_mode, FxRenderMode::Effects3D);
+        assert_eq!(cfg.key.material_index, fx_3d::MATERIAL_BUBBLE);
+        let (speed, gravity, lifetime) = fx_3d::MATERIAL_PRESETS[fx_3d::MATERIAL_BUBBLE as usize];
+        assert_eq!((cfg.key.speed, cfg.key.gravity, cfg.key.lifetime), (speed, gravity, lifetime));
+    }
+
+    #[test]
+    fn 既定ではどのトリガも打った文字を出さない() {
         let cfg = Config::default();
         for p in [cfg.mouse, cfg.right, cfg.double, cfg.key] {
-            assert_eq!(p.render_mode, FxRenderMode::Particles2D);
+            assert_ne!(p.shape, FxShape::Typed);
         }
     }
 
@@ -343,7 +355,6 @@ mod tests {
         let cfg = Config::default();
         assert_eq!(cfg.right.palette, FxPalette::Neon);
         assert!(cfg.double.twinkle);
-        assert_eq!(cfg.key.shape, FxShape::Typed);
         assert_eq!(cfg.mouse.shape, FxShape::Default);
     }
 }

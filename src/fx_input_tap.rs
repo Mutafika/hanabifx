@@ -4,10 +4,10 @@
 //! `NSEvent.addGlobalMonitorForEventsMatchingMask:` fires for events
 //! delivered to *other* apps, not to our own process — covers the
 //! normal case where the fx overlay is click-through and inputs go
-//! to whichever app the user is using. Inside the handler we discard
-//! the event payload (no keylogging, only "something happened" +
-//! event kind) and read the live cursor location from
-//! `[NSEvent mouseLocation]`.
+//! to whichever app the user is using. Inside the handler we keep only
+//! the event kind, the live cursor location from `[NSEvent mouseLocation]`
+//! and, for keyDown, the first typed character (for the opt-in `Typed`
+//! shape). Nothing is stored, logged or sent.
 //!
 //! `addLocalMonitorForEventsMatchingMask:` covers the *opposite*
 //! case: events that come to hanabifx itself. This matters when
