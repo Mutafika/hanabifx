@@ -21,12 +21,14 @@ mod fx_3d;
 mod fx_3d_render;
 mod fx_input_tap;
 mod fx_particle;
+mod fx_pool;
+mod preview;
 mod settings_ui;
 mod status_menu;
 
 use std::sync::{Arc, Mutex};
 
-use sabitori::{div, text, BackdropBlur, DeclarativeApp, Element, ExtraWindow, Px, ViewContext};
+use sabitori::{div, BackdropBlur, DeclarativeApp, Element, ExtraWindow, ViewContext};
 use settings_ui::Trigger;
 
 #[cfg(target_os = "macos")]
@@ -56,6 +58,10 @@ const OVERLAY_COLLECTION_BEHAVIOR: NSWindowCollectionBehavior =
 #[cfg(target_os = "macos")]
 const SETTINGS_WINDOW_LEVEL: isize = NSFloatingWindowLevel + 1;
 
+/// プレビュー窓の level。 設定パネルのすぐ上に重ねる。
+#[cfg(target_os = "macos")]
+const PREVIEW_WINDOW_LEVEL: isize = SETTINGS_WINDOW_LEVEL + 1;
+
 /// 粒子が飛んでいる間の tick/描画間隔 (≈120Hz)。 ProMotion で native、
 /// 60Hz でも vsync に綺麗に載る。
 const FRAME_INTERVAL_ACTIVE: std::time::Duration = std::time::Duration::from_millis(8);
@@ -64,6 +70,8 @@ const FRAME_INTERVAL_IDLE: std::time::Duration = std::time::Duration::from_milli
 
 /// fx を描く extra window の key。
 const FX_WINDOW_KEY: &str = "fx";
+/// 設定パネルのプレビュー枠に重ねる extra window の key。 パネル表示中だけ居る。
+const PREVIEW_WINDOW_KEY: &str = "preview";
 /// 設定パネルを出さない時の primary window の大きさ (論理 px)。
 const HIDDEN_PRIMARY_SIZE: (f32, f32) = (1.0, 1.0);
 
@@ -94,12 +102,17 @@ struct MenuOutcome {
 }
 
 struct HanabiFx {
-    fx_state: Arc<Mutex<fx_particle::FxState>>,
-    fx3d_state: Arc<Mutex<fx_3d::Fx3DState>>,
-    /// fx window の GPU。 `setup_extra_scene` で埋まる。
-    gpu: Option<fx_3d_render::GpuHandles>,
-    /// 3D renderer。 最初の 3D burst で初めて作る (2D だけなら一生 None)。
-    renderer_3d: Option<fx_3d_render::Fx3dRenderer>,
+    /// 全画面 fx のプール。 入力タップと共有する。
+    fx: Arc<Mutex<fx_pool::FxPools>>,
+    /// 全画面 fx window の 3D。
+    fx_scene: fx_3d_render::SceneSlot,
+    /// 設定パネルのプレビュー (全画面 fx とは別のプール)。
+    preview: preview::PreviewStage,
+    /// プレビュー窓の 3D。 窓を閉じたら手放す。
+    preview_scene: fx_3d_render::SceneSlot,
+    /// extra window の組み直し (プレビュー窓の出し入れ) 待ち。
+    /// `take_window_reconcile` で 1 回だけ立てて返す。
+    window_reconcile: bool,
     cfg: Arc<Mutex<config::Config>>,
     /// プライマリディスプレイの論理サイズ。 `Arc<Mutex<...>>` で共有してる
     /// のは、 macOS のディスプレイ構成変更 (`NSApplicationDidChangeScreen-
@@ -157,11 +170,28 @@ impl HanabiFx {
         }
         set_dock_visible(false);
         self.settings_hidden = true;
+        self.on_settings_visibility_changed();
     }
 
     #[cfg(not(target_os = "macos"))]
     fn hide_settings_window(&mut self) {
         self.settings_hidden = true;
+        self.on_settings_visibility_changed();
+    }
+
+    /// 設定パネルが見えているか (= プレビューを回すか)。
+    fn settings_visible(&self) -> bool {
+        self.edit_mode && !self.settings_hidden
+    }
+
+    /// パネルの出し入れに合わせてプレビュー窓を出し入れする。 閉じる時は
+    /// プレビューの粒子と GPU 資源も捨てる。
+    fn on_settings_visibility_changed(&mut self) {
+        self.window_reconcile = true;
+        if !self.settings_visible() {
+            self.preview.reset();
+            self.preview_scene.release();
+        }
     }
 
     /// `hide_settings_window` の逆: 1x1 の primary を設定パネルの大きさに
@@ -182,12 +212,14 @@ impl HanabiFx {
             window.focus_window();
             window.request_redraw();
         }
+        self.on_settings_visibility_changed();
     }
 
     #[cfg(not(target_os = "macos"))]
     fn show_settings_window(&mut self) {
         self.edit_mode = true;
         self.settings_hidden = false;
+        self.on_settings_visibility_changed();
     }
 
     /// 設定パネルを置く位置 (画面中央)。 fx の live preview は cursor 周りに
@@ -196,6 +228,26 @@ impl HanabiFx {
         let (pw, ph) = settings_ui::panel_size();
         let (sw, sh) = self.screen_size_now();
         ((sw - pw) * 0.5, (sh - ph) * 0.5)
+    }
+
+    /// プレビュー窓の画面上の位置と大きさ。 パネルの位置 + 枠のオフセット。
+    fn preview_window_frame(&self) -> ((f32, f32), (f32, f32)) {
+        let (px, py) = self.settings_position();
+        let (x, y, w, h) = settings_ui::preview_rect();
+        ((px + x, py + y), (w, h))
+    }
+
+    fn preview_size(&self) -> (f32, f32) {
+        self.preview_window_frame().1
+    }
+
+    /// extra window の key に対応する 3D の置き場。
+    fn scene_slot(&mut self, key: &str) -> Option<&mut fx_3d_render::SceneSlot> {
+        match key {
+            FX_WINDOW_KEY => Some(&mut self.fx_scene),
+            PREVIEW_WINDOW_KEY => Some(&mut self.preview_scene),
+            _ => None,
+        }
     }
 
     /// メニューバーから来た操作で状態を変える。 保存は呼び出し側
@@ -222,9 +274,7 @@ impl HanabiFx {
     /// 生きている粒子が 1 つでもあるか。 lock 失敗時は false (毒された
     /// Mutex で描画を回し続けるより止める方が安全)。
     fn particles_alive(&self) -> bool {
-        let alive_2d = self.fx_state.lock().map(|s| !s.particles.is_empty()).unwrap_or(false);
-        let alive_3d = self.fx3d_state.lock().map(|s| !s.bursts.is_empty()).unwrap_or(false);
-        alive_2d || alive_3d
+        self.fx.lock().map(|s| !s.is_empty()).unwrap_or(false)
     }
 
     /// 共有された `screen_size` を 1 回読んで返すヘルパー。 lock 失敗時は
@@ -253,56 +303,8 @@ impl HanabiFx {
     }
 
     fn fx_overlay_view(&self) -> Element {
-        let st = match self.fx_state.lock() {
-            Ok(g) => g,
-            Err(_) => return div(),
-        };
-        let particles: Vec<Element> = st
-            .particles
-            .iter()
-            .map(|p| {
-                use fx_particle::ShapeKind;
-                let d = p.radius * 2.0;
-                let alpha = p.alpha();
-                let c = p.color.with_alpha(alpha);
-                match p.shape {
-                    ShapeKind::Disc => div()
-                        .pos(p.x - p.radius, p.y - p.radius)
-                        .w(Px(d))
-                        .h(Px(d))
-                        .rounded_px(p.radius)
-                        .bg(c),
-                    ShapeKind::Square => div()
-                        .pos(p.x - p.radius, p.y - p.radius)
-                        .w(Px(d))
-                        .h(Px(d))
-                        .rounded_px(1.5)
-                        .bg(c),
-                    ShapeKind::Ring => div()
-                        .pos(p.x - p.radius, p.y - p.radius)
-                        .w(Px(d))
-                        .h(Px(d))
-                        .rounded_px(p.radius)
-                        .border(2.0, c),
-                    ShapeKind::Glyph(ch) => {
-                        let font_size = p.radius * 2.6;
-                        div()
-                            .pos(p.x - p.radius * 1.2, p.y - p.radius * 1.2)
-                            .w(Px(p.radius * 2.4))
-                            .h(Px(p.radius * 2.4))
-                            .flex_row()
-                            .items_center()
-                            .justify_center()
-                            .children([text(ch.to_string()).font_size(font_size).color(c)])
-                    }
-                }
-            })
-            .collect();
-        let (sw, sh) = self.screen_size_now();
-        div()
-            .w(Px(sw))
-            .h(Px(sh))
-            .children(particles)
+        let size = self.screen_size_now();
+        self.fx.lock().map(|s| s.view_2d(size)).unwrap_or_else(|_| div())
     }
 }
 
@@ -360,69 +362,71 @@ impl DeclarativeApp for HanabiFx {
     }
 
     fn extra_windows(&self) -> Vec<ExtraWindow> {
-        vec![ExtraWindow {
-            key: FX_WINDOW_KEY.to_string(),
-            title: "hanabifx-fx".to_string(),
-            // 起動時点の画面サイズ。 ディスプレイ構成が変わったら
-            // `register_display_change_observer` が `set_extra_window` で
-            // 受け取った実 window を resize する。
-            size: self.screen_size_now(),
-            position: Some((0.0, 0.0)),
+        let overlay = |key: &str, size, position| ExtraWindow {
+            key: key.to_string(),
+            title: format!("hanabifx-{key}"),
+            size,
+            position: Some(position),
             min_size: (1.0, 1.0),
             transparent: true,
             decorations: false,
             backdrop_blur: None,
             backdrop_blur_top_strip_height: None,
             scene_3d: true,
-        }]
+        };
+        // fx: 起動時点の画面サイズ。 ディスプレイ構成が変わったら
+        // `register_display_change_observer` が `set_extra_window` で
+        // 受け取った実 window を resize する。
+        let mut windows = vec![overlay(FX_WINDOW_KEY, self.screen_size_now(), (0.0, 0.0))];
+        if self.settings_visible() {
+            let (position, size) = self.preview_window_frame();
+            windows.push(overlay(PREVIEW_WINDOW_KEY, size, position));
+        }
+        windows
+    }
+
+    fn take_window_reconcile(&mut self) -> bool {
+        std::mem::take(&mut self.window_reconcile)
     }
 
     #[cfg(target_os = "macos")]
     fn macos_configure_extra_window(&self, key: &str, window: &winit::window::Window) {
-        if key == FX_WINDOW_KEY {
-            configure_fx_window(window);
+        match key {
+            FX_WINDOW_KEY => configure_fx_window(window),
+            PREVIEW_WINDOW_KEY => configure_click_through_window(window, PREVIEW_WINDOW_LEVEL),
+            _ => {}
         }
     }
 
     fn view_for(&self, key: &str, _ctx: &ViewContext) -> Element {
-        if key == FX_WINDOW_KEY {
-            self.fx_overlay_view()
-        } else {
-            div()
+        match key {
+            FX_WINDOW_KEY => self.fx_overlay_view(),
+            PREVIEW_WINDOW_KEY => self.preview.pools().view_2d(self.preview_size()),
+            _ => div(),
         }
     }
 
     fn setup_extra_scene(&mut self, key: &str, ctx: &sabitori::GpuContext) {
-        if key == FX_WINDOW_KEY {
-            self.gpu = Some(fx_3d_render::GpuHandles::from_ctx(ctx));
+        if let Some(scene) = self.scene_slot(key) {
+            scene.setup(ctx);
         }
     }
 
     fn on_resize_extra_scene(&mut self, key: &str, ctx: &sabitori::GpuContext) {
-        if key != FX_WINDOW_KEY {
-            return;
-        }
-        self.gpu = Some(fx_3d_render::GpuHandles::from_ctx(ctx));
-        if let Some(r) = self.renderer_3d.as_mut() {
-            r.resize(ctx.surface_width, ctx.surface_height);
+        if let Some(scene) = self.scene_slot(key) {
+            scene.resize(ctx);
         }
     }
 
     fn render_extra_scene(&mut self, key: &str, ctx: &mut sabitori::SceneRenderContext) {
-        if key != FX_WINDOW_KEY {
-            return;
-        }
-        let Ok(state) = self.fx3d_state.lock() else { return };
-        if state.bursts.is_empty() {
-            return;
-        }
-        if self.renderer_3d.is_none() {
-            let Some(gpu) = self.gpu.as_ref() else { return };
-            self.renderer_3d = fx_3d_render::Fx3dRenderer::new(gpu);
-        }
         let cfg = self.cfg.lock().map(|g| *g).unwrap_or_default();
-        if let Some(r) = self.renderer_3d.as_mut() {
-            r.render(ctx, &state, &cfg);
+        match key {
+            FX_WINDOW_KEY => {
+                let Ok(state) = self.fx.lock() else { return };
+                self.fx_scene.render(ctx, &state.d3, &cfg);
+            }
+            PREVIEW_WINDOW_KEY => self.preview_scene.render(ctx, &self.preview.pools().d3, &cfg),
+            _ => {}
         }
     }
 
@@ -456,6 +460,10 @@ impl DeclarativeApp for HanabiFx {
             settings_ui::ClickEffect::SwitchTab(t) => {
                 drop(cfg_guard);
                 self.active_trigger = t;
+            }
+            settings_ui::ClickEffect::ReplayPreview => {
+                drop(cfg_guard);
+                self.preview.replay();
             }
             settings_ui::ClickEffect::HideSettings => {
                 drop(cfg_guard);
@@ -496,7 +504,8 @@ impl DeclarativeApp for HanabiFx {
     /// `is_animating` で名乗る。 名乗らないと lazy_render がループを park して
     /// 次の入力まで粒子が止まる。
     fn is_animating(&self) -> bool {
-        self.particles_alive()
+        // 設定パネルが出ている間はプレビューが繰り返し上がり続ける。
+        self.particles_alive() || self.settings_visible()
     }
 
     /// 粒子が「居る → 全消滅」 の遷移フレームだけ 1 回 true。 消滅した最終
@@ -531,7 +540,7 @@ impl DeclarativeApp for HanabiFx {
     }
 
     fn target_frame_interval(&self) -> std::time::Duration {
-        if self.particles_alive() {
+        if self.is_animating() {
             FRAME_INTERVAL_ACTIVE
         } else {
             FRAME_INTERVAL_IDLE
@@ -539,11 +548,13 @@ impl DeclarativeApp for HanabiFx {
     }
 
     fn tick(&mut self, dt: f32) {
-        if let Ok(mut s) = self.fx_state.lock() {
+        if let Ok(mut s) = self.fx.lock() {
             s.tick(dt);
         }
-        if let Ok(mut s) = self.fx3d_state.lock() {
-            s.tick(dt);
+        if self.settings_visible() {
+            let params = self.cfg.lock().map(|c| *self.active_trigger.params(&c)).unwrap_or_default();
+            let size = self.preview_size();
+            self.preview.tick(dt, self.active_trigger, &params, size);
         }
     }
 }
@@ -566,11 +577,18 @@ fn ns_window(window: &winit::window::Window) -> Option<Retained<NSWindow>> {
 /// fx オーバーレイ NSWindow: click-through, floating level, all-spaces, 透明。
 #[cfg(target_os = "macos")]
 fn configure_fx_window(window: &winit::window::Window) {
+    configure_click_through_window(window, NSFloatingWindowLevel);
+}
+
+/// 描くだけの透明 NSWindow (fx オーバーレイ / プレビュー): click-through、
+/// 全 Space、 影なし、 動かせない。 `level` だけ用途で変える。
+#[cfg(target_os = "macos")]
+fn configure_click_through_window(window: &winit::window::Window, level: isize) {
     let Some(ns_window) = ns_window(window) else {
         return;
     };
     ns_window.setIgnoresMouseEvents(true);
-    ns_window.setLevel(NSFloatingWindowLevel);
+    ns_window.setLevel(level);
     ns_window.setCollectionBehavior(OVERLAY_COLLECTION_BEHAVIOR);
     ns_window.setHasShadow(false);
     ns_window.setMovable(false);
@@ -716,8 +734,7 @@ fn main() {
     set_dock_visible(edit_mode);
 
     let cfg = Arc::new(Mutex::new(config::Config::load_or_create()));
-    let fx_state = Arc::new(Mutex::new(fx_particle::FxState::default()));
-    let fx3d_state = Arc::new(Mutex::new(fx_3d::Fx3DState::default()));
+    let fx = Arc::new(Mutex::new(fx_pool::FxPools::default()));
     // 共有 screen_size。 起動後にディスプレイ構成が変わると
     // `register_display_change_observer` が中身を更新する。 入力タップと
     // `HanabiFx` の view メソッド群が同じ Arc を持って毎回 lock して読む。
@@ -740,13 +757,11 @@ fn main() {
     );
 
     // 入力タップ。
-    let tap_state = fx_state.clone();
-    let tap_state_3d = fx3d_state.clone();
+    let tap_fx = fx.clone();
     let tap_cfg = cfg.clone();
     fx_input_tap::start(screen_size.clone(), move |trigger, x, y, typed_label| {
         tap_cfg.clear_poison();
-        tap_state.clear_poison();
-        tap_state_3d.clear_poison();
+        tap_fx.clear_poison();
         let snapshot = match tap_cfg.lock() {
             Ok(g) => *g,
             Err(_) => return,
@@ -760,25 +775,17 @@ fn main() {
             fx_input_tap::FxTrigger::MouseDouble => snapshot.double,
             fx_input_tap::FxTrigger::Key => snapshot.key,
         };
-        match params.render_mode {
-            config::FxRenderMode::Particles2D => {
-                if let Ok(mut s) = tap_state.lock() {
-                    s.burst(x, y, &params, typed_label.as_deref());
-                }
-            }
-            config::FxRenderMode::Effects3D => {
-                if let Ok(mut s) = tap_state_3d.lock() {
-                    s.burst(x, y, &params, params.material_index as usize);
-                }
-            }
+        if let Ok(mut s) = tap_fx.lock() {
+            s.burst(x, y, &params, typed_label.as_deref());
         }
     });
 
     let app = HanabiFx {
-        fx_state,
-        fx3d_state,
-        gpu: None,
-        renderer_3d: None,
+        fx,
+        fx_scene: Default::default(),
+        preview: Default::default(),
+        preview_scene: Default::default(),
+        window_reconcile: false,
         cfg,
         screen_size,
         edit_mode,
@@ -799,10 +806,11 @@ mod tests {
 
     fn app() -> HanabiFx {
         HanabiFx {
-            fx_state: Arc::new(Mutex::new(fx_particle::FxState::default())),
-            fx3d_state: Arc::new(Mutex::new(fx_3d::Fx3DState::default())),
-            gpu: None,
-            renderer_3d: None,
+            fx: Arc::new(Mutex::new(fx_pool::FxPools::default())),
+            fx_scene: Default::default(),
+            preview: Default::default(),
+            preview_scene: Default::default(),
+            window_reconcile: false,
             cfg: Arc::new(Mutex::new(config::Config::default())),
             screen_size: Arc::new(Mutex::new((1920.0, 1080.0))),
             edit_mode: false,
@@ -815,7 +823,7 @@ mod tests {
     }
 
     fn burst(app: &HanabiFx, lifetime: f32) {
-        app.fx_state.lock().unwrap().burst(
+        app.fx.lock().unwrap().d2.burst(
             10.0,
             10.0,
             &FxParams { lifetime, count: 4, ..FxParams::default() },
@@ -851,7 +859,7 @@ mod tests {
     #[test]
     fn _3d_burst_も_is_animating_に数える() {
         let mut a = app();
-        a.fx3d_state.lock().unwrap().burst(10.0, 10.0, &FxParams { lifetime: 0.5, ..FxParams::default() }, 14);
+        a.fx.lock().unwrap().d3.burst(10.0, 10.0, &FxParams { lifetime: 0.5, ..FxParams::default() }, 14);
         assert!(a.is_animating());
         assert!(!a.poll_dirty(), "動いている間は is_animating の担当");
         a.tick(1.0);
@@ -890,6 +898,56 @@ mod tests {
         assert!(!outcome.config_changed);
         assert!(a.edit_mode);
         assert!(!a.settings_hidden);
+    }
+
+    #[test]
+    fn プレビュー窓は設定パネルが出ている間だけ居る() {
+        let mut a = app();
+        assert!(a.extra_windows().iter().all(|w| w.key != PREVIEW_WINDOW_KEY), "常駐中は無い");
+        assert!(!a.take_window_reconcile());
+
+        a.handle_menu_command(status_menu::MenuCommand::OpenSettings);
+        assert!(a.take_window_reconcile(), "開いたら窓を組み直す");
+        assert!(!a.take_window_reconcile(), "要求は 1 回きり");
+        let extras = a.extra_windows();
+        let preview = extras.iter().find(|w| w.key == PREVIEW_WINDOW_KEY).expect("プレビュー窓");
+        // パネル左上 + 枠のオフセットにぴったり重なる。
+        let (px, py) = a.settings_position();
+        let (x, y, w, h) = settings_ui::preview_rect();
+        assert_eq!(preview.position, Some((px + x, py + y)));
+        assert_eq!(preview.size, (w, h));
+        assert!(preview.scene_3d, "3D のマテリアルもプレビューする");
+
+        a.hide_settings_window();
+        assert!(a.take_window_reconcile(), "閉じたら窓を組み直す");
+        assert!(a.extra_windows().iter().all(|w| w.key != PREVIEW_WINDOW_KEY));
+    }
+
+    #[test]
+    fn パネル表示中はプレビューが回り続ける() {
+        let mut a = app();
+        a.tick(0.1);
+        assert!(a.preview.pools().is_empty(), "パネルが無ければ上げない");
+
+        a.handle_menu_command(status_menu::MenuCommand::OpenSettings);
+        assert!(a.is_animating(), "粒子が無くても止めない");
+        a.tick(0.0);
+        assert!(!a.preview.pools().is_empty(), "開いたらすぐ上がる");
+        assert!(a.fx.lock().unwrap().is_empty(), "全画面 fx には混ざらない");
+
+        a.hide_settings_window();
+        assert!(a.preview.pools().is_empty(), "閉じたら捨てる");
+        assert!(!a.is_animating());
+    }
+
+    #[test]
+    fn プレビューは選んでいるタブの設定で上がる() {
+        let mut a = app();
+        a.handle_menu_command(status_menu::MenuCommand::OpenSettings);
+        a.cfg.lock().unwrap().right.count = 7;
+        a.on_click("tab-right");
+        a.tick(0.0);
+        assert_eq!(a.preview.pools().d2.particles.len(), 7);
     }
 
     #[test]

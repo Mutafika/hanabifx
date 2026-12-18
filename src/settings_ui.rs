@@ -1,15 +1,23 @@
 //! 設定パネルの view + click handler。 4 トリガ (Mouse / Right / Double / Key)
-//! を タブで切り替え、 各 trigger の 9 param を +/- ボタン (数値) や ◀▶ ボタン
-//! (enum) で編集する。 drag slider を実装しないので click だけで全機能完結する
-//! 構造。 派手さは無いが配線が極端に単純。
+//! をタブで切り替え、 各 trigger の param を編集する。
 //!
-//! View 関数は HanabiFx の view() から `--edit` モード時のみ呼ばれる。 click
+//! 左右 2 列:
+//! - 左: 有効/無効、 タブ、 2D/3D、 数値 param (+/- ボタン)
+//! - 右: プレビュー枠と、 見た目の選択 (形 / マテリアル / パレット)。
+//!   選択肢はアイコン付きのボタンを並べて直接選ぶ (matcha の FX タブから移植)
+//!
+//! プレビュー枠そのものは空の箱で、 花火は main.rs がこの枠の上に重ねる
+//! click-through の窓 ([`preview_rect`]) に描く。 drag slider を実装しない
+//! ので click だけで全機能完結する。
+//!
+//! View 関数は HanabiFx の view() から設定パネル表示中のみ呼ばれる。 click
 //! handler は HanabiFx::on_click から id プレフィクスで dispatch される。
 
 use sabitori::{div, text, Color, Element, Px};
 
 use crate::config::{Config, FxPalette, FxParams, FxRenderMode, FxShape};
 use crate::fx_3d;
+use crate::fx_particle;
 
 /// 現在表示中の trigger タブ。 view 構築側が main 構造体に持つ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +29,13 @@ pub enum Trigger {
 }
 
 impl Trigger {
+    /// タブの並び順。
+    pub const ALL: [Trigger; 4] = [Trigger::Mouse, Trigger::Right, Trigger::Double, Trigger::Key];
+
+    fn from_slug(slug: &str) -> Option<Trigger> {
+        Trigger::ALL.into_iter().find(|t| t.id_slug() == slug)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Trigger::Mouse => "Mouse",
@@ -55,16 +70,49 @@ impl Trigger {
     }
 }
 
-const PANEL_W: f32 = 360.0;
+// ─────────────────────────────── レイアウト ───────────────────────────────
+//
+// プレビュー枠の位置は main.rs が窓を重ねるのに使うので、 flex に任せず
+// 定数から絶対配置で決める (view と preview_rect が同じ定数を見る)。
+
+const PANEL_W: f32 = 640.0;
 const PANEL_H: f32 = 600.0;
+const PAD: f32 = 16.0;
+const COL_GAP: f32 = 16.0;
+const LEFT_W: f32 = 300.0;
+const RIGHT_X: f32 = PAD + LEFT_W + COL_GAP;
+const RIGHT_W: f32 = PANEL_W - RIGHT_X - PAD;
+const SECTION_LABEL_H: f32 = 18.0;
+const SECTION_GAP: f32 = 12.0;
+const PREVIEW_Y: f32 = PAD + SECTION_LABEL_H + 6.0;
+const PREVIEW_H: f32 = 220.0;
+const PICKER_Y: f32 = PREVIEW_Y + PREVIEW_H + SECTION_GAP;
+
+/// 選択肢ボタンの間隔。
+const PILL_GAP: f32 = 4.0;
+const SHAPE_PILL: (f32, f32) = (32.0, 32.0);
+const PALETTE_PILL: (f32, f32) = (52.0, 30.0);
+const MATERIAL_COLS: usize = 4;
+const MATERIAL_PILL_H: f32 = 24.0;
+/// 選択肢アイコンの描画枠。
+const ICON_W: f32 = 22.0;
+const ICON_H: f32 = 18.0;
+const SWATCH_DOT: f32 = 5.0;
+
 const BG: Color = Color { r: 0.10, g: 0.10, b: 0.12, a: 0.95 };
 const PANEL_BG: Color = Color { r: 0.14, g: 0.14, b: 0.16, a: 1.0 };
+/// プレビュー枠の地。 花火が映えるよう他より暗く。
+const PREVIEW_BG: Color = Color { r: 0.03, g: 0.03, b: 0.05, a: 1.0 };
+const PREVIEW_HOVER_BG: Color = Color { r: 0.06, g: 0.06, b: 0.09, a: 1.0 };
 const TEXT: Color = Color { r: 0.92, g: 0.92, b: 0.94, a: 1.0 };
 const MUTED: Color = Color { r: 0.55, g: 0.55, b: 0.60, a: 1.0 };
-const ACCENT: Color = Color { r: 0.45, g: 0.85, b: 0.55, a: 1.0 };
 const BTN_BG: Color = Color { r: 0.22, g: 0.22, b: 0.25, a: 1.0 };
 const BTN_ACTIVE_BG: Color = Color { r: 0.30, g: 0.65, b: 0.45, a: 1.0 };
 const BTN_HOVER_BG: Color = Color { r: 0.30, g: 0.30, b: 0.34, a: 1.0 };
+const BTN_DISABLED_BG: Color = Color { r: 0.16, g: 0.16, b: 0.18, a: 1.0 };
+
+/// プレビュー枠のクリック id。
+pub const PREVIEW_ID: &str = "preview";
 
 /// 数値 param 1 つぶんの仕様。 行の描画 (min/max でボタンを灰色にする、
 /// 値を整形する) と [`handle_click`] の増減が同じ値を見るように 1 箇所へ
@@ -146,38 +194,56 @@ pub fn panel_size() -> (f32, f32) {
     (PANEL_W, PANEL_H)
 }
 
+/// プレビュー枠の位置と大きさ (パネル左上からの論理 px)。 `(x, y, w, h)`。
+pub fn preview_rect() -> (f32, f32, f32, f32) {
+    (RIGHT_X, PREVIEW_Y, RIGHT_W, PREVIEW_H)
+}
+
 pub fn view(cfg: &Config, active: Trigger) -> Element {
     let p = active.params(cfg);
+    div()
+        .w(Px(PANEL_W))
+        .h(Px(PANEL_H))
+        .bg(BG)
+        .children([
+            left_column(cfg, active).pos(PAD, PAD),
+            preview_header().pos(RIGHT_X, PAD),
+            div()
+                .id(PREVIEW_ID)
+                .pos(RIGHT_X, PREVIEW_Y)
+                .w(Px(RIGHT_W))
+                .h(Px(PREVIEW_H))
+                .bg(PREVIEW_BG)
+                .rounded_px(8.0)
+                .pressable(PREVIEW_HOVER_BG),
+            pickers(p, active).pos(RIGHT_X, PICKER_Y),
+        ])
+}
+
+fn left_column(cfg: &Config, active: Trigger) -> Element {
+    let p = active.params(cfg);
+    let slug = active.id_slug();
+    let is_3d = p.render_mode == FxRenderMode::Effects3D;
 
     let tabs = div().flex_row().gap(4.0).children(
-        [Trigger::Mouse, Trigger::Right, Trigger::Double, Trigger::Key]
-            .into_iter()
-            .map(|t| tab_button(t, t == active))
-            .collect::<Vec<_>>(),
+        Trigger::ALL.into_iter().map(|t| tab_button(t, t == active)).collect::<Vec<_>>(),
     );
 
-    let enabled_row = div()
-        .flex_row()
-        .items_center()
-        .gap(8.0)
-        .children([
-            text("Enabled").font_size(13.0).color(MUTED).w(Px(70.0)),
-            toggle_button("enabled", cfg.enabled),
-        ]);
-
-    let is_3d = p.render_mode == FxRenderMode::Effects3D;
-    let mut rows: Vec<Element> = vec![enum_row(
+    let mut rows: Vec<Element> = vec![labeled_row(
         "Mode",
-        mode_label(p.render_mode),
-        &format!("p-{}-mode", active.id_slug()),
+        div().flex_row().gap(PILL_GAP).children(
+            MODE_ORDER
+                .into_iter()
+                .map(|m| {
+                    text_pill(
+                        &format!("p-{slug}-mode-{}", mode_slug(m)),
+                        mode_label(m),
+                        p.render_mode == m,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        ),
     )];
-    if is_3d {
-        rows.push(enum_row(
-            "Material",
-            material_label(p.material_index),
-            &format!("p-{}-material", active.id_slug()),
-        ));
-    }
     // 3D は radius を使わない (unit sphere 固定)。
     rows.extend(
         PARAM_SPECS
@@ -193,163 +259,185 @@ pub fn view(cfg: &Config, active: Trigger) -> Element {
                 .map(|spec| param_row(spec, p, active)),
         );
     } else {
-        rows.push(twinkle_row(p.twinkle, active));
-        rows.push(shape_row(p.shape, active));
+        rows.push(labeled_row("Twinkle", toggle_button(&format!("p-{slug}-twinkle"), p.twinkle)));
     }
-    rows.push(palette_row(p.palette, active));
 
-    let footer = div()
-        .flex_row()
-        .gap(6.0)
-        .mt(Px(8.0))
-        .children([
-            action_button("reset", "Reset trigger"),
-            action_button("done", "Done"),
-            action_button("quit", "Quit"),
-        ]);
+    let footer = div().flex_row().gap(6.0).mt(Px(8.0)).children([
+        action_button("reset", "Reset trigger"),
+        action_button("done", "Done"),
+        action_button("quit", "Quit"),
+    ]);
 
+    div().w(Px(LEFT_W)).flex_col().gap(10.0).children([
+        text("hanabifx").font_size(18.0).color(TEXT),
+        text("changes apply instantly").font_size(11.0).color(MUTED),
+        labeled_row("Enabled", toggle_button("enabled", cfg.enabled)),
+        tabs,
+        div()
+            .w_full()
+            .bg(PANEL_BG)
+            .rounded_px(8.0)
+            .pl(Px(12.0))
+            .pr(Px(12.0))
+            .py(Px(12.0))
+            .flex_col()
+            .gap(8.0)
+            .children(rows),
+        footer,
+    ])
+}
+
+fn preview_header() -> Element {
     div()
-        .w(Px(PANEL_W))
-        .h(Px(PANEL_H))
-        .bg(BG)
-        .child(
-            div()
-                .w_full()
-                .h_full()
-                .pl(Px(16.0)).pr(Px(16.0))
-                .py(Px(16.0))
-                .flex_col()
-                .gap(10.0)
-                .children([
-                    text("hanabifx").font_size(18.0).color(TEXT),
-                    text("press keys / click to preview")
-                        .font_size(11.0)
-                        .color(MUTED),
-                    enabled_row,
-                    tabs,
-                    div()
-                        .w_full()
-                        .bg(PANEL_BG)
-                        .rounded_px(8.0)
-                        .pl(Px(12.0)).pr(Px(12.0))
-                        .py(Px(12.0))
-                        .flex_col()
-                        .gap(8.0)
-                        .children(rows),
-                    footer,
-                ]),
-        )
+        .w(Px(RIGHT_W))
+        .h(Px(SECTION_LABEL_H))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .children([
+            text("Preview").font_size(13.0).color(TEXT),
+            text("click to replay").font_size(11.0).color(MUTED),
+        ])
+}
+
+/// プレビューの下に並べる見た目の選択。 2D は形、 3D はマテリアル。
+/// パレットはどちらでも効く。
+fn pickers(p: &FxParams, active: Trigger) -> Element {
+    let slug = active.id_slug();
+    let main_picker = match p.render_mode {
+        FxRenderMode::Particles2D => section(
+            "Shape",
+            pill_row(SHAPE_ORDER.into_iter().map(|s| {
+                icon_pill(
+                    &format!("p-{slug}-shape-{}", shape_slug(s)),
+                    SHAPE_PILL,
+                    p.shape == s,
+                    shape_icon(s),
+                )
+            })),
+        ),
+        FxRenderMode::Effects3D => section("Material", material_grid(p.material_index, slug)),
+    };
+    let palette = section(
+        "Palette",
+        pill_row(PALETTE_ORDER.into_iter().map(|pal| {
+            icon_pill(
+                &format!("p-{slug}-palette-{}", palette_slug(pal)),
+                PALETTE_PILL,
+                p.palette == pal,
+                palette_icon(pal),
+            )
+        })),
+    );
+    div().w(Px(RIGHT_W)).flex_col().gap(SECTION_GAP).children([main_picker, palette])
+}
+
+fn section(label: &str, body: Element) -> Element {
+    div().w_full().flex_col().gap(6.0).children([
+        text(label.to_string()).font_size(13.0).color(MUTED),
+        body,
+    ])
+}
+
+fn pill_row(pills: impl Iterator<Item = Element>) -> Element {
+    div().flex_row().gap(PILL_GAP).children(pills.collect::<Vec<_>>())
+}
+
+/// マテリアル (murakumo 全部 + Boom) を MATERIAL_COLS 列の格子で。
+fn material_grid(current: u32, slug: &str) -> Element {
+    let pill_w = (RIGHT_W - PILL_GAP * (MATERIAL_COLS - 1) as f32) / MATERIAL_COLS as f32;
+    let indices: Vec<u32> = (0..MATERIAL_CHOICES).collect();
+    let rows: Vec<Element> = indices
+        .chunks(MATERIAL_COLS)
+        .map(|chunk| {
+            pill_row(chunk.iter().map(|&i| {
+                div()
+                    .id(format!("p-{slug}-material-{i}"))
+                    .w(Px(pill_w))
+                    .h(Px(MATERIAL_PILL_H))
+                    .bg(if i == current { BTN_ACTIVE_BG } else { BTN_BG })
+                    .rounded_px(5.0)
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .child(text(material_label(i)).font_size(11.0).color(TEXT))
+                    .pressable(BTN_HOVER_BG)
+            }))
+        })
+        .collect();
+    div().flex_col().gap(PILL_GAP).children(rows)
 }
 
 fn tab_button(t: Trigger, active: bool) -> Element {
-    let bg = if active { BTN_ACTIVE_BG } else { BTN_BG };
+    text_pill(&format!("tab-{}", t.id_slug()), t.label(), active)
+}
+
+/// 文字だけの選択ボタン (タブ / 2D・3D)。
+fn text_pill(id: &str, label: &str, active: bool) -> Element {
     div()
-        .id(format!("tab-{}", t.id_slug()))
+        .id(id.to_string())
         .h(Px(28.0))
-        .pl(Px(12.0)).pr(Px(12.0))
-        .bg(bg)
+        .pl(Px(12.0))
+        .pr(Px(12.0))
+        .bg(if active { BTN_ACTIVE_BG } else { BTN_BG })
         .rounded_px(6.0)
         .flex_row()
         .items_center()
         .justify_center()
-        .child(text(t.label()).font_size(12.0).color(TEXT))
+        .child(text(label.to_string()).font_size(12.0).color(TEXT))
         .pressable(BTN_HOVER_BG)
+}
+
+/// アイコン入りの選択ボタン (形 / パレット)。
+fn icon_pill(id: &str, size: (f32, f32), active: bool, icon: Element) -> Element {
+    div()
+        .id(id.to_string())
+        .w(Px(size.0))
+        .h(Px(size.1))
+        .bg(if active { BTN_ACTIVE_BG } else { BTN_BG })
+        .rounded_px(6.0)
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .child(icon)
+        .pressable(BTN_HOVER_BG)
+}
+
+fn labeled_row(label: &str, control: Element) -> Element {
+    div().flex_row().items_center().gap(8.0).children([
+        text(label.to_string()).font_size(13.0).color(MUTED).w(Px(80.0)),
+        control,
+    ])
 }
 
 fn param_row(spec: &ParamSpec, p: &FxParams, active: Trigger) -> Element {
     let value = spec.value(p);
     let id_base = format!("p-{}-{}", active.id_slug(), spec.field);
-    row_layout(
+    labeled_row(
         spec.label,
-        spec.format(value),
-        value > spec.min + EDGE_EPSILON,
-        value < spec.max - EDGE_EPSILON,
-        &id_base,
-    )
-}
-
-fn row_layout(
-    label: &str,
-    value_str: String,
-    can_dec: bool,
-    can_inc: bool,
-    id_base: &str,
-) -> Element {
-    div()
-        .flex_row()
-        .items_center()
-        .gap(8.0)
-        .children([
-            text(label.to_string()).font_size(13.0).color(MUTED).w(Px(80.0)),
-            small_button(&format!("{id_base}-dec"), "−", can_dec),
+        div().flex_row().items_center().gap(8.0).children([
+            small_button(&format!("{id_base}-dec"), "−", value > spec.min + EDGE_EPSILON),
             div()
                 .w(Px(72.0))
                 .flex_row()
                 .justify_center()
-                .child(text(value_str).font_size(13.0).color(TEXT)),
-            small_button(&format!("{id_base}-inc"), "+", can_inc),
-        ])
-}
-
-fn twinkle_row(value: bool, active: Trigger) -> Element {
-    div()
-        .flex_row()
-        .items_center()
-        .gap(8.0)
-        .children([
-            text("Twinkle").font_size(13.0).color(MUTED).w(Px(80.0)),
-            toggle_button(&format!("p-{}-twinkle", active.id_slug()), value),
-        ])
-}
-
-fn shape_row(value: FxShape, active: Trigger) -> Element {
-    let id_base = format!("p-{}-shape", active.id_slug());
-    enum_row(
-        "Shape",
-        shape_label(value),
-        &id_base,
+                .child(text(spec.format(value)).font_size(13.0).color(TEXT)),
+            small_button(&format!("{id_base}-inc"), "+", value < spec.max - EDGE_EPSILON),
+        ]),
     )
-}
-
-fn palette_row(value: FxPalette, active: Trigger) -> Element {
-    let id_base = format!("p-{}-palette", active.id_slug());
-    enum_row(
-        "Palette",
-        palette_label(value),
-        &id_base,
-    )
-}
-
-fn enum_row(label: &str, value_label: &'static str, id_base: &str) -> Element {
-    div()
-        .flex_row()
-        .items_center()
-        .gap(8.0)
-        .children([
-            text(label.to_string()).font_size(13.0).color(MUTED).w(Px(80.0)),
-            small_button(&format!("{id_base}-prev"), "◀", true),
-            div()
-                .w(Px(80.0))
-                .flex_row()
-                .justify_center()
-                .child(text(value_label).font_size(12.0).color(ACCENT)),
-            small_button(&format!("{id_base}-next"), "▶", true),
-        ])
 }
 
 fn small_button(id: &str, label: &str, enabled: bool) -> Element {
-    let bg = if enabled { BTN_BG } else { Color { r: 0.16, g: 0.16, b: 0.18, a: 1.0 } };
-    let fg = if enabled { TEXT } else { MUTED };
     let mut el = div()
         .id(id.to_string())
         .w(Px(28.0))
         .h(Px(24.0))
-        .bg(bg)
+        .bg(if enabled { BTN_BG } else { BTN_DISABLED_BG })
         .rounded_px(5.0)
         .flex_row()
         .items_center()
         .justify_center()
-        .child(text(label.to_string()).font_size(14.0).color(fg));
+        .child(text(label.to_string()).font_size(14.0).color(if enabled { TEXT } else { MUTED }));
     if enabled {
         el = el.pressable(BTN_HOVER_BG);
     }
@@ -357,79 +445,76 @@ fn small_button(id: &str, label: &str, enabled: bool) -> Element {
 }
 
 fn action_button(id: &str, label: &str) -> Element {
-    div()
-        .id(id.to_string())
-        .h(Px(28.0))
-        .pl(Px(12.0)).pr(Px(12.0))
-        .bg(BTN_BG)
-        .rounded_px(6.0)
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .child(text(label.to_string()).font_size(12.0).color(TEXT))
-        .pressable(BTN_HOVER_BG)
+    text_pill(id, label, false)
 }
 
 fn toggle_button(id: &str, value: bool) -> Element {
-    let bg = if value { BTN_ACTIVE_BG } else { BTN_BG };
-    let label = if value { "ON" } else { "OFF" };
     div()
         .id(id.to_string())
         .h(Px(24.0))
-        .pl(Px(10.0)).pr(Px(10.0))
-        .bg(bg)
+        .pl(Px(10.0))
+        .pr(Px(10.0))
+        .bg(if value { BTN_ACTIVE_BG } else { BTN_BG })
         .rounded_px(5.0)
         .flex_row()
         .items_center()
         .justify_center()
-        .child(text(label.to_string()).font_size(12.0).color(TEXT))
+        .child(text(if value { "ON" } else { "OFF" }).font_size(12.0).color(TEXT))
         .pressable(BTN_HOVER_BG)
 }
 
-fn shape_label(s: FxShape) -> &'static str {
-    match s {
-        FxShape::Default => "default",
-        FxShape::Disc => "disc",
-        FxShape::Square => "square",
-        FxShape::Ring => "ring",
-        FxShape::Triangle => "triangle",
-        FxShape::Star => "star",
-        FxShape::Heart => "heart",
-        FxShape::Typed => "typed",
+// ───────────────────────────── 選択肢のアイコン ─────────────────────────────
+//
+// 押す前に「何が起きるか」 が見えるよう、 各ボタンに小さな見本を焼く
+// (matcha の FX タブから移植)。 形は実際の図形、 パレットは色の並び。
+
+fn shape_icon(shape: FxShape) -> Element {
+    let centered = |el: Element, w: f32, h: f32| {
+        div().w(Px(ICON_W)).h(Px(ICON_H)).child(el.pos((ICON_W - w) / 2.0, (ICON_H - h) / 2.0))
+    };
+    let glyph = |ch: &str| {
+        div()
+            .w(Px(ICON_W))
+            .h(Px(ICON_H))
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .child(text(ch.to_string()).font_size(14.0).color(TEXT))
+    };
+    match shape {
+        FxShape::Default => glyph("·"),
+        FxShape::Disc => centered(div().w(Px(12.0)).h(Px(12.0)).rounded_px(6.0).bg(TEXT), 12.0, 12.0),
+        FxShape::Square => centered(div().w(Px(11.0)).h(Px(11.0)).rounded_px(1.0).bg(TEXT), 11.0, 11.0),
+        FxShape::Ring => centered(div().w(Px(12.0)).h(Px(12.0)).rounded_px(6.0).border(1.6, TEXT), 12.0, 12.0),
+        FxShape::Triangle => glyph("▲"),
+        FxShape::Star => glyph("★"),
+        FxShape::Heart => glyph("♥"),
+        // 「打った文字が飛ぶ」。 Aa だとラテン文字のラベルと紛れるので漢字。
+        FxShape::Typed => glyph("字"),
     }
 }
 
-fn mode_label(m: FxRenderMode) -> &'static str {
-    match m {
-        FxRenderMode::Particles2D => "2D",
-        FxRenderMode::Effects3D => "3D",
-    }
+fn palette_icon(palette: FxPalette) -> Element {
+    let dots: Vec<Element> = fx_particle::palette_swatch(palette)
+        .into_iter()
+        .map(|c| div().w(Px(SWATCH_DOT)).h(Px(SWATCH_DOT)).rounded_px(SWATCH_DOT / 2.0).bg(c))
+        .collect();
+    div()
+        .w(Px(ICON_W))
+        .h(Px(ICON_H))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(2.0)
+        .children(dots)
 }
 
-/// murakumo のマテリアル名。 最後の 1 枠は hanabifx 側の複合 Boom。
-fn material_label(idx: u32) -> &'static str {
-    let i = idx as usize;
-    if i == fx_3d::COMBO_BOOM {
-        fx_3d::COMBO_BOOM_NAME
-    } else {
-        murakumo::MATERIAL_NAMES.get(i).copied().unwrap_or("?")
-    }
-}
-
-/// 選べるマテリアル数 (murakumo 全部 + Boom)。
-const MATERIAL_CHOICES: u32 = fx_3d::COMBO_BOOM as u32 + 1;
+// ───────────────────────────── enum ⇔ id slug ─────────────────────────────
+//
+// ボタン id に enum の値を slug で埋める。 作る側 (view) と読む側
+// (handle_click) が同じ順序表と slug 関数を見る。
 
 const MODE_ORDER: [FxRenderMode; 2] = [FxRenderMode::Particles2D, FxRenderMode::Effects3D];
-
-fn palette_label(p: FxPalette) -> &'static str {
-    match p {
-        FxPalette::Default => "default",
-        FxPalette::Mono => "mono",
-        FxPalette::Pastel => "pastel",
-        FxPalette::Neon => "neon",
-        FxPalette::Rainbow => "rainbow",
-    }
-}
 
 const SHAPE_ORDER: [FxShape; 8] = [
     FxShape::Default,
@@ -450,88 +535,138 @@ const PALETTE_ORDER: [FxPalette; 5] = [
     FxPalette::Rainbow,
 ];
 
-fn cycle<T: Copy + PartialEq>(order: &[T], current: T, dir: i32) -> T {
-    let n = order.len() as i32;
-    let idx = order.iter().position(|x| *x == current).unwrap_or(0) as i32;
-    let next = (idx + dir).rem_euclid(n) as usize;
-    order[next]
+/// 選べるマテリアル数 (murakumo 全部 + Boom)。
+const MATERIAL_CHOICES: u32 = fx_3d::COMBO_BOOM as u32 + 1;
+
+fn mode_slug(m: FxRenderMode) -> &'static str {
+    match m {
+        FxRenderMode::Particles2D => "2d",
+        FxRenderMode::Effects3D => "3d",
+    }
+}
+
+fn mode_label(m: FxRenderMode) -> &'static str {
+    match m {
+        FxRenderMode::Particles2D => "2D",
+        FxRenderMode::Effects3D => "3D",
+    }
+}
+
+fn shape_slug(s: FxShape) -> &'static str {
+    match s {
+        FxShape::Default => "default",
+        FxShape::Disc => "disc",
+        FxShape::Square => "square",
+        FxShape::Ring => "ring",
+        FxShape::Triangle => "triangle",
+        FxShape::Star => "star",
+        FxShape::Heart => "heart",
+        FxShape::Typed => "typed",
+    }
+}
+
+fn palette_slug(p: FxPalette) -> &'static str {
+    match p {
+        FxPalette::Default => "default",
+        FxPalette::Mono => "mono",
+        FxPalette::Pastel => "pastel",
+        FxPalette::Neon => "neon",
+        FxPalette::Rainbow => "rainbow",
+    }
+}
+
+/// `order` の中から `slug_of(x) == slug` のものを探す。
+fn find_by_slug<T: Copy>(order: &[T], slug: &str, slug_of: fn(T) -> &'static str) -> Option<T> {
+    order.iter().copied().find(|x| slug_of(*x) == slug)
+}
+
+/// murakumo のマテリアル名。 最後の 1 枠は hanabifx 側の複合 Boom。
+fn material_label(idx: u32) -> &'static str {
+    let i = idx as usize;
+    if i == fx_3d::COMBO_BOOM {
+        fx_3d::COMBO_BOOM_NAME
+    } else {
+        murakumo::MATERIAL_NAMES.get(i).copied().unwrap_or("?")
+    }
 }
 
 /// クリックされたボタン id を解釈して cfg を直接書き換え、 呼び出し側が
 /// 引き受ける後始末を [`ClickEffect`] で返す。 id の形は
 /// `tab-<trigger>` / `p-<trigger>-<field>[-<action>]` / `enabled` /
-/// `reset` / `done` / `quit` の 6 種で、 知らない id は
+/// `preview` / `reset` / `done` / `quit` で、 知らない id は
 /// [`ClickEffect::None`]。
 pub fn handle_click(id: &str, cfg: &mut Config, active: Trigger) -> ClickEffect {
-    // タブ切替
     if let Some(slug) = id.strip_prefix("tab-") {
-        let t = match slug {
-            "mouse" => Trigger::Mouse,
-            "right" => Trigger::Right,
-            "double" => Trigger::Double,
-            "key" => Trigger::Key,
-            _ => return ClickEffect::None,
-        };
-        return ClickEffect::SwitchTab(t);
+        return Trigger::from_slug(slug).map_or(ClickEffect::None, ClickEffect::SwitchTab);
     }
-    if id == "enabled" {
-        cfg.enabled = !cfg.enabled;
-        return ClickEffect::Changed;
-    }
-    if id == "quit" {
-        return ClickEffect::Quit;
-    }
-    if id == "done" {
-        return ClickEffect::HideSettings;
-    }
-    if id == "reset" {
-        *active.params_mut(cfg) = FxParams::default();
-        return ClickEffect::Changed;
-    }
-    if let Some(rest) = id.strip_prefix("p-") {
-        // 形式: p-<trigger>-<field>-<dec|inc|prev|next>
-        // 例: p-mouse-speed-inc
-        let mut parts = rest.splitn(3, '-');
-        let trig_slug = parts.next().unwrap_or("");
-        let field = parts.next().unwrap_or("");
-        let action = parts.next().unwrap_or("");
-        let trig = match trig_slug {
-            "mouse" => Trigger::Mouse,
-            "right" => Trigger::Right,
-            "double" => Trigger::Double,
-            "key" => Trigger::Key,
-            _ => return ClickEffect::None,
-        };
-        let p = trig.params_mut(cfg);
-        // twinkle だけは増減ではなく ON/OFF トグルで、 id も
-        // `p-<trigger>-twinkle` で終わる (action 部分を持たない)。
-        if field == "twinkle" {
-            p.twinkle = !p.twinkle;
+    match id {
+        "enabled" => {
+            cfg.enabled = !cfg.enabled;
             return ClickEffect::Changed;
         }
-        let dir: f32 = match action {
-            "dec" | "prev" => -1.0,
-            "inc" | "next" => 1.0,
-            _ => return ClickEffect::None,
-        };
-        match field {
-            "mode" => p.render_mode = cycle(&MODE_ORDER, p.render_mode, dir as i32),
-            "material" => {
-                let next = (p.material_index as i32 + dir as i32).rem_euclid(MATERIAL_CHOICES as i32) as u32;
-                p.material_index = next;
-                // マテリアルの物理 (炎は昇る、 岩は落ちる…) に motion を合わせる。
-                fx_3d::apply_material_preset(p, next as usize);
+        PREVIEW_ID => return ClickEffect::ReplayPreview,
+        "quit" => return ClickEffect::Quit,
+        "done" => return ClickEffect::HideSettings,
+        "reset" => {
+            *active.params_mut(cfg) = FxParams::default();
+            return ClickEffect::Changed;
+        }
+        _ => {}
+    }
+    let Some(rest) = id.strip_prefix("p-") else {
+        return ClickEffect::None;
+    };
+    // 形式: p-<trigger>-<field>-<action>
+    // action は数値 param なら dec / inc、 選択肢なら選んだ値の slug
+    // (material は index)。 例: p-mouse-speed-inc / p-key-shape-star
+    let mut parts = rest.splitn(3, '-');
+    let trig = parts.next().and_then(Trigger::from_slug);
+    let field = parts.next().unwrap_or("");
+    let action = parts.next().unwrap_or("");
+    let Some(trig) = trig else {
+        return ClickEffect::None;
+    };
+    let p = trig.params_mut(cfg);
+    match field {
+        // twinkle だけは action を持たない ON/OFF トグル。
+        "twinkle" => p.twinkle = !p.twinkle,
+        "mode" => match find_by_slug(&MODE_ORDER, action, mode_slug) {
+            Some(m) => p.render_mode = m,
+            None => return ClickEffect::None,
+        },
+        "shape" => match find_by_slug(&SHAPE_ORDER, action, shape_slug) {
+            Some(s) => p.shape = s,
+            None => return ClickEffect::None,
+        },
+        "palette" => match find_by_slug(&PALETTE_ORDER, action, palette_slug) {
+            Some(pal) => p.palette = pal,
+            None => return ClickEffect::None,
+        },
+        "material" => match action.parse::<u32>() {
+            Ok(i) if i < MATERIAL_CHOICES => {
+                // マテリアルの物理 (炎は昇る、 岩は落ちる…) に motion を
+                // 合わせる。 同じものを押し直しただけなら、 手で詰めた
+                // motion を消さないよう触らない。
+                if p.material_index != i {
+                    p.material_index = i;
+                    fx_3d::apply_material_preset(p, i as usize);
+                }
             }
-            "shape" => p.shape = cycle(&SHAPE_ORDER, p.shape, dir as i32),
-            "palette" => p.palette = cycle(&PALETTE_ORDER, p.palette, dir as i32),
-            _ => match ParamSpec::find(field) {
+            _ => return ClickEffect::None,
+        },
+        _ => {
+            let dir = match action {
+                "dec" => -1.0,
+                "inc" => 1.0,
+                _ => return ClickEffect::None,
+            };
+            match ParamSpec::find(field) {
                 Some(spec) => spec.nudge(p, dir),
                 None => return ClickEffect::None,
-            },
+            }
         }
-        return ClickEffect::Changed;
     }
-    ClickEffect::None
+    ClickEffect::Changed
 }
 
 #[must_use]
@@ -540,13 +675,14 @@ pub enum ClickEffect {
     None,
     Changed,
     SwitchTab(Trigger),
+    /// プレビューを今の設定で上げ直す。
+    ReplayPreview,
     /// パネルを 1x1 click-through window に畳んで fx だけ走らせ続ける
     /// (実装の経緯は `HanabiFx::hide_settings_window` のコメント)。 再表示は
     /// メニューバーの花火アイコンから。
     HideSettings,
     Quit,
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -621,14 +757,29 @@ mod tests {
     }
 
     #[test]
-    fn shape_と_palette_は巡回する() {
+    fn shape_と_palette_はボタンの値を直接選ぶ() {
         let mut c = cfg();
-        let _ = handle_click("p-mouse-shape-prev", &mut c, Trigger::Mouse);
-        assert_eq!(c.mouse.shape, *SHAPE_ORDER.last().unwrap(), "先頭から prev で末尾へ回る");
-        let _ = handle_click("p-mouse-shape-next", &mut c, Trigger::Mouse);
-        assert_eq!(c.mouse.shape, SHAPE_ORDER[0]);
-        let _ = handle_click("p-mouse-palette-next", &mut c, Trigger::Mouse);
-        assert_eq!(c.mouse.palette, PALETTE_ORDER[1]);
+        assert_eq!(handle_click("p-mouse-shape-star", &mut c, Trigger::Mouse), ClickEffect::Changed);
+        assert_eq!(c.mouse.shape, FxShape::Star);
+        let _ = handle_click("p-mouse-palette-neon", &mut c, Trigger::Mouse);
+        assert_eq!(c.mouse.palette, FxPalette::Neon);
+    }
+
+    #[test]
+    fn 全選択肢の_slug_が往復する() {
+        // view が作る id を handler が必ず読めること。
+        for s in SHAPE_ORDER {
+            assert_eq!(find_by_slug(&SHAPE_ORDER, shape_slug(s), shape_slug), Some(s));
+        }
+        for p in PALETTE_ORDER {
+            assert_eq!(find_by_slug(&PALETTE_ORDER, palette_slug(p), palette_slug), Some(p));
+        }
+        for m in MODE_ORDER {
+            assert_eq!(find_by_slug(&MODE_ORDER, mode_slug(m), mode_slug), Some(m));
+        }
+        for t in Trigger::ALL {
+            assert_eq!(Trigger::from_slug(t.id_slug()), Some(t));
+        }
     }
 
     #[test]
@@ -662,25 +813,108 @@ mod tests {
     }
 
     #[test]
-    fn mode_は_2d_と_3d_を行き来する() {
+    fn mode_は_2d_と_3d_を選ぶ() {
         let mut c = cfg();
-        let _ = handle_click("p-mouse-mode-next", &mut c, Trigger::Mouse);
+        let _ = handle_click("p-mouse-mode-3d", &mut c, Trigger::Mouse);
         assert_eq!(c.mouse.render_mode, FxRenderMode::Effects3D);
-        let _ = handle_click("p-mouse-mode-next", &mut c, Trigger::Mouse);
+        let _ = handle_click("p-mouse-mode-2d", &mut c, Trigger::Mouse);
         assert_eq!(c.mouse.render_mode, FxRenderMode::Particles2D);
     }
 
     #[test]
-    fn material_は_boom_込みで巡回して_preset_を当てる() {
+    fn material_は_boom_まで選べて_preset_を当てる() {
         let mut c = cfg();
         c.mouse.material_index = 0;
-        let _ = handle_click("p-mouse-material-prev", &mut c, Trigger::Mouse);
-        assert_eq!(c.mouse.material_index as usize, fx_3d::COMBO_BOOM, "先頭から prev で Boom へ");
+        let boom = format!("p-mouse-material-{}", fx_3d::COMBO_BOOM);
+        let _ = handle_click(&boom, &mut c, Trigger::Mouse);
+        assert_eq!(c.mouse.material_index as usize, fx_3d::COMBO_BOOM);
         assert_eq!(material_label(c.mouse.material_index), "Boom");
-        let _ = handle_click("p-mouse-material-next", &mut c, Trigger::Mouse);
+        let _ = handle_click("p-mouse-material-0", &mut c, Trigger::Mouse);
         assert_eq!(c.mouse.material_index, 0);
         let (speed, gravity, lifetime) = fx_3d::MATERIAL_PRESETS[0];
         assert_eq!((c.mouse.speed, c.mouse.gravity, c.mouse.lifetime), (speed, gravity, lifetime));
+    }
+
+    #[test]
+    fn 同じ_material_を押し直しても手で詰めた_motion_は残す() {
+        let mut c = cfg();
+        let _ = handle_click("p-mouse-material-0", &mut c, Trigger::Mouse);
+        let _ = handle_click("p-mouse-speed-inc", &mut c, Trigger::Mouse);
+        let tuned = c.mouse.speed;
+        let _ = handle_click("p-mouse-material-0", &mut c, Trigger::Mouse);
+        assert_eq!(c.mouse.speed, tuned);
+    }
+
+    #[test]
+    fn 範囲外の_material_は無視する() {
+        let mut c = cfg();
+        let before = c;
+        let out = format!("p-mouse-material-{MATERIAL_CHOICES}");
+        for id in [out.as_str(), "p-mouse-material-x", "p-mouse-shape-nope", "p-mouse-mode-4d"] {
+            assert_eq!(handle_click(id, &mut c, Trigger::Mouse), ClickEffect::None, "id={id}");
+        }
+        assert_eq!(c, before);
+    }
+
+    #[test]
+    fn プレビュー枠のクリックは上げ直し() {
+        let mut c = cfg();
+        let before = c;
+        assert_eq!(handle_click(PREVIEW_ID, &mut c, Trigger::Mouse), ClickEffect::ReplayPreview);
+        assert_eq!(c, before);
+    }
+
+    /// id 付き要素の `(id, x, y, w, h)`。 2D / 3D 両方の画面で。
+    fn laid_out_ids() -> Vec<(String, f32, f32, f32, f32)> {
+        let mut c = cfg();
+        let mut out = Vec::new();
+        for mode in MODE_ORDER {
+            // 3D は Hue 行が出る material で (行数が一番多い)。
+            c.mouse.render_mode = mode;
+            c.mouse.material_index = 0;
+            let built = sabitori::testing::layout(&view(&c, Trigger::Mouse), PANEL_W, PANEL_H);
+            out.extend(built.hit_regions.iter().filter_map(|r| {
+                let id = r.id.clone()?;
+                Some((id, r.rect.origin.x, r.rect.origin.y, r.rect.size.width, r.rect.size.height))
+            }));
+        }
+        out
+    }
+
+    #[test]
+    fn プレビュー枠は_preview_rect_の位置に出る() {
+        // main.rs はこの矩形に窓を重ねる。 view とずれると花火が枠の外に出る。
+        let (x, y, w, h) = preview_rect();
+        let ids = laid_out_ids();
+        let found = ids.iter().find(|(id, ..)| id == PREVIEW_ID).expect("preview 枠がある");
+        assert_eq!((found.1, found.2, found.3, found.4), (x, y, w, h));
+    }
+
+    #[test]
+    fn 全ボタンがパネルの内側に収まる() {
+        for (id, x, y, w, h) in laid_out_ids() {
+            assert!(x >= 0.0 && y >= 0.0, "{id} が左上にはみ出す");
+            assert!(x + w <= PANEL_W + EDGE_EPSILON, "{id} が右にはみ出す ({})", x + w);
+            assert!(y + h <= PANEL_H + EDGE_EPSILON, "{id} が下にはみ出す ({})", y + h);
+        }
+    }
+
+    #[test]
+    fn 左右の列は重ならない() {
+        for (id, x, _, w, _) in laid_out_ids() {
+            let in_left = x + w <= PAD + LEFT_W + EDGE_EPSILON;
+            let in_right = x >= RIGHT_X - EDGE_EPSILON;
+            assert!(in_left || in_right, "{id} が列の境目をまたぐ");
+        }
+    }
+
+    #[test]
+    fn マテリアルは全部ボタンになる() {
+        let ids = laid_out_ids();
+        for i in 0..MATERIAL_CHOICES {
+            let id = format!("p-mouse-material-{i}");
+            assert!(ids.iter().any(|(x, ..)| *x == id), "{id}");
+        }
     }
 
     #[test]

@@ -205,6 +205,15 @@ fn default_shape_for_palette(_p: FxPalette) -> ShapeKind {
     ShapeKind::Disc
 }
 
+/// 見本に並べる色数。 設定パネルのパレットのアイコン用。
+pub const SWATCH_LEN: usize = 5;
+
+/// パレットの見本色。 burst と同じ [`pick_color`] から取るので、 アイコンと
+/// 実際の粒子の色がずれない。
+pub fn palette_swatch(palette: FxPalette) -> [Color; SWATCH_LEN] {
+    std::array::from_fn(|i| pick_color(palette, i, i as f32 / SWATCH_LEN as f32, 0))
+}
+
 fn pick_color(palette: FxPalette, i: usize, t: f32, seed: u32) -> Color {
     match palette {
         FxPalette::Default => {

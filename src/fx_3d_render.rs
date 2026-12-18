@@ -64,6 +64,49 @@ impl GpuHandles {
     }
 }
 
+/// 3D を描く extra window 1 枚ぶんの GPU 状態。 fx 全画面とプレビューの
+/// 2 枚が同じ手順 (setup で handle を覚える → 初めて描く時に renderer を
+/// 作る → resize に追従) を踏むので、 ここにまとめる。
+#[derive(Default)]
+pub struct SceneSlot {
+    gpu: Option<GpuHandles>,
+    /// 最初に 3D burst を描く時に初めて作る (2D だけなら一生 None)。
+    renderer: Option<Fx3dRenderer>,
+}
+
+impl SceneSlot {
+    /// window が (作り直しを含めて) できた時。 前の window の renderer は
+    /// 別 surface 向けなので捨てる。
+    pub fn setup(&mut self, ctx: &sabitori::GpuContext) {
+        *self = Self { gpu: Some(GpuHandles::from_ctx(ctx)), renderer: None };
+    }
+
+    pub fn resize(&mut self, ctx: &sabitori::GpuContext) {
+        self.gpu = Some(GpuHandles::from_ctx(ctx));
+        if let Some(r) = self.renderer.as_mut() {
+            r.resize(ctx.surface_width, ctx.surface_height);
+        }
+    }
+
+    pub fn render(&mut self, ctx: &mut sabitori::SceneRenderContext, state: &Fx3DState, cfg: &Config) {
+        if state.bursts.is_empty() {
+            return;
+        }
+        if self.renderer.is_none() {
+            let Some(gpu) = self.gpu.as_ref() else { return };
+            self.renderer = Fx3dRenderer::new(gpu);
+        }
+        if let Some(r) = self.renderer.as_mut() {
+            r.render(ctx, state, cfg);
+        }
+    }
+
+    /// window を閉じた時。 GPU 資源を手放す。
+    pub fn release(&mut self) {
+        *self = Self::default();
+    }
+}
+
 pub struct Fx3dRenderer {
     renderer: seimei::Renderer,
     mat_pass: murakumo::MaterialPass,
