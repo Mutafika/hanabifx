@@ -6,9 +6,10 @@
 //! burst を spawn する。
 //!
 //! fx 全画面は常に sabitori の extra window (`scene_3d = true`) に描く。
-//! 3D を差し込めるのが extra だけなので。 primary は `--edit` なら設定
-//! パネル、 そうでなければ (0, 0) の 1x1 click-through 窓 (event loop を
-//! 回すためだけに居る — 経緯は `hide_settings_window`)。
+//! 3D を差し込めるのが extra だけなので。 primary は設定パネルを出している
+//! 間はパネル、 そうでなければ (0, 0) の 1x1 click-through 窓 (event loop を
+//! 回すためだけに居る — 経緯は `hide_settings_window`)。 設定パネルは
+//! `--edit` 起動か、 メニューバーの花火アイコン ([`status_menu`]) から開く。
 //!
 //! スコープ:
 //! - 単一ディスプレイ (primary)。 multi-display は未対応
@@ -21,6 +22,7 @@ mod fx_3d_render;
 mod fx_input_tap;
 mod fx_particle;
 mod settings_ui;
+mod status_menu;
 
 use std::sync::{Arc, Mutex};
 
@@ -85,6 +87,12 @@ fn primary_screen_size() -> (f32, f32) {
     (1920.0, 1080.0)
 }
 
+/// メニュー操作 1 回分の結果。
+struct MenuOutcome {
+    redraw: bool,
+    config_changed: bool,
+}
+
 struct HanabiFx {
     fx_state: Arc<Mutex<fx_particle::FxState>>,
     fx3d_state: Arc<Mutex<fx_3d::Fx3DState>>,
@@ -111,7 +119,7 @@ struct HanabiFx {
     /// 共有スロット。 observer は `main()` で `sabitori::run_declarative`
     /// より前に登録するので、 `set_extra_window` で後から埋める。
     fx_window_slot: Arc<Mutex<Option<Arc<winit::window::Window>>>>,
-    /// `--edit` 起動後に「Done」 を押された後の状態。 view() を空 div に
+    /// 設定パネルで「Done」 を押された後の状態。 view() を空 div に
     /// 切り替えて余計な layout コストも避ける。
     settings_hidden: bool,
     /// 前フレームで粒子が居たかどうか。 粒子が「居る → 全消滅」 の遷移を
@@ -147,12 +155,68 @@ impl HanabiFx {
             // することで「もし 1px が見えても」 黒点が出ないようにする。
             configure_fx_window(window);
         }
+        set_dock_visible(false);
         self.settings_hidden = true;
     }
 
     #[cfg(not(target_os = "macos"))]
     fn hide_settings_window(&mut self) {
         self.settings_hidden = true;
+    }
+
+    /// `hide_settings_window` の逆: 1x1 の primary を設定パネルの大きさに
+    /// 戻して画面中央に出す。 常駐 (`--edit` なし) 起動でもメニューバーから
+    /// 開けるよう、 ここで edit モードに入る。
+    #[cfg(target_os = "macos")]
+    fn show_settings_window(&mut self) {
+        use winit::dpi::{LogicalPosition, LogicalSize};
+        self.edit_mode = true;
+        self.settings_hidden = false;
+        set_dock_visible(true);
+        if let Some(window) = self.primary_window.as_ref() {
+            let (pw, ph) = settings_ui::panel_size();
+            let (x, y) = self.settings_position();
+            let _ = window.request_inner_size(LogicalSize::new(pw, ph));
+            window.set_outer_position(LogicalPosition::new(x, y));
+            configure_settings_window(window);
+            window.focus_window();
+            window.request_redraw();
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn show_settings_window(&mut self) {
+        self.edit_mode = true;
+        self.settings_hidden = false;
+    }
+
+    /// 設定パネルを置く位置 (画面中央)。 fx の live preview は cursor 周りに
+    /// 散るので、 パネル自体に隠れる範囲は妥協してもらう前提。
+    fn settings_position(&self) -> (f32, f32) {
+        let (pw, ph) = settings_ui::panel_size();
+        let (sw, sh) = self.screen_size_now();
+        ((sw - pw) * 0.5, (sh - ph) * 0.5)
+    }
+
+    /// メニューバーから来た操作で状態を変える。 保存は呼び出し側
+    /// ([`Self::poll_dirty`]) が [`MenuOutcome::config_changed`] を見て行う
+    /// (テストで本物の設定ファイルに書かないため)。
+    fn handle_menu_command(&mut self, cmd: status_menu::MenuCommand) -> MenuOutcome {
+        use status_menu::MenuCommand;
+        match cmd {
+            MenuCommand::OpenSettings => {
+                self.show_settings_window();
+                MenuOutcome { redraw: true, config_changed: false }
+            }
+            MenuCommand::TogglePause => {
+                if let Ok(mut cfg) = self.cfg.lock() {
+                    cfg.enabled = !cfg.enabled;
+                }
+                // 設定パネルが出ていれば enabled トグルの表示も変わる。
+                MenuOutcome { redraw: self.edit_mode && !self.settings_hidden, config_changed: true }
+            }
+            MenuCommand::Quit => std::process::exit(0),
+        }
     }
 
     /// 生きている粒子が 1 つでもあるか。 lock 失敗時は false (毒された
@@ -182,6 +246,7 @@ impl HanabiFx {
             Ok(g) => *g,
             Err(_) => return,
         };
+        status_menu::set_paused(!snapshot.enabled);
         if let Err(e) = save_config(&snapshot) {
             eprintln!("[hanabifx] config persist failed: {e}");
         }
@@ -256,11 +321,7 @@ impl DeclarativeApp for HanabiFx {
 
     fn position(&self) -> Option<(f32, f32)> {
         if self.edit_mode {
-            // 画面中央に置く。 fx の live preview は cursor 周りに散るので、
-            // パネル自体に隠れる範囲は妥協してもらう前提。
-            let (pw, ph) = settings_ui::panel_size();
-            let (sw, sh) = self.screen_size_now();
-            Some(((sw - pw) * 0.5, (sh - ph) * 0.5))
+            Some(self.settings_position())
         } else {
             Some((0.0, 0.0))
         }
@@ -408,6 +469,12 @@ impl DeclarativeApp for HanabiFx {
 
     fn set_window(&mut self, window: Arc<winit::window::Window>) {
         self.primary_window = Some(window);
+        // NSApp が立ち上がった後 (= 最初の window ができた時) に出す。
+        #[cfg(target_os = "macos")]
+        if let Some(mtm) = MainThreadMarker::new() {
+            let paused = self.cfg.lock().map(|c| !c.enabled).unwrap_or(false);
+            status_menu::install(mtm, paused);
+        }
     }
 
     fn set_extra_window(&mut self, key: &str, window: Arc<winit::window::Window>) {
@@ -438,6 +505,20 @@ impl DeclarativeApp for HanabiFx {
     /// 粒子が wgpu surface に焼き付いたまま残る (mouse 単発クリックで顕在化、
     /// 連打する keyboard では新粒子が来るので気付きにくい)。
     fn poll_dirty(&mut self) -> bool {
+        // メニューバーの操作はここで拾う (待機中も 16ms 刻みで呼ばれる)。
+        let mut redraw = false;
+        let mut config_changed = false;
+        for cmd in status_menu::drain() {
+            let outcome = self.handle_menu_command(cmd);
+            redraw |= outcome.redraw;
+            config_changed |= outcome.config_changed;
+        }
+        if config_changed {
+            self.persist_config();
+        }
+        if redraw {
+            return true;
+        }
         if self.particles_alive() {
             self.had_particles_last_frame = true;
             return false;
@@ -504,6 +585,8 @@ fn configure_settings_window(window: &winit::window::Window) {
     let Some(ns_window) = ns_window(window) else {
         return;
     };
+    // メニューバーから開いた時は fx 用の click-through 設定が残っているので戻す。
+    ns_window.setIgnoresMouseEvents(false);
     ns_window.setLevel(SETTINGS_WINDOW_LEVEL);
     ns_window.setCollectionBehavior(OVERLAY_COLLECTION_BEHAVIOR);
     ns_window.setAcceptsMouseMovedEvents(true);
@@ -592,6 +675,27 @@ fn register_display_change_observer(
     };
 }
 
+/// 設定パネルを出している間だけ dock に出す (Regular)。 キー入力を受けて
+/// アプリ切替の対象にするため。 常駐中は Accessory で dock から消す。
+/// dock icon のセットも出す時だけ: Accessory では何も出ないのに icns
+/// (1.3MB / 複数解像度) を NSImage が展開してしまい、 常駐側で CG image に
+/// 8MB 積む + ImageIO 一式をロードするだけになるので。
+#[cfg(target_os = "macos")]
+fn set_dock_visible(visible: bool) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let app = NSApplication::sharedApplication(mtm);
+    if visible {
+        app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+        set_dock_icon(mtm);
+        app.activate();
+    } else {
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_dock_visible(_visible: bool) {}
+
 /// `Config::config_path` と同じ場所に書き戻す。 載っているフィールドだけ
 /// pretty toml で出力。
 fn save_config(cfg: &config::Config) -> std::io::Result<()> {
@@ -609,25 +713,7 @@ fn save_config(cfg: &config::Config) -> std::io::Result<()> {
 fn main() {
     let edit_mode = std::env::args().any(|a| a == "--edit");
 
-    // macOS の activation policy。 edit モードでは Regular にして dock icon を
-    // 出し、 アプリ切替対象にする (キー入力受け付けに必要)。 fx-only モードでは
-    // Accessory にして dock icon を隠す。
-    #[cfg(target_os = "macos")]
-    if let Some(mtm) = MainThreadMarker::new() {
-        let app = NSApplication::sharedApplication(mtm);
-        let policy = if edit_mode {
-            NSApplicationActivationPolicy::Regular
-        } else {
-            NSApplicationActivationPolicy::Accessory
-        };
-        app.setActivationPolicy(policy);
-        // dock icon のセットは edit モードだけ。 Accessory では dock に何も
-        // 出ないのに icns (1.3MB / 複数解像度) を NSImage が展開してしまい、
-        // 常駐側で CG image に 8MB 積む + ImageIO 一式をロードするだけになる。
-        if edit_mode {
-            set_dock_icon(mtm);
-        }
-    }
+    set_dock_visible(edit_mode);
 
     let cfg = Arc::new(Mutex::new(config::Config::load_or_create()));
     let fx_state = Arc::new(Mutex::new(fx_particle::FxState::default()));
@@ -782,6 +868,28 @@ mod tests {
         assert_eq!(extras[0].key, FX_WINDOW_KEY);
         assert!(extras[0].scene_3d);
         assert_eq!(a.size(), HIDDEN_PRIMARY_SIZE, "primary は 1x1 の駆動用");
+    }
+
+    #[test]
+    fn メニューの一時停止は_enabled_を反転する() {
+        let mut a = app();
+        assert!(a.cfg.lock().unwrap().enabled);
+        let outcome = a.handle_menu_command(status_menu::MenuCommand::TogglePause);
+        assert!(outcome.config_changed, "保存が要る");
+        assert!(!outcome.redraw, "設定パネルが閉じていれば描き直し不要");
+        assert!(!a.cfg.lock().unwrap().enabled);
+        a.handle_menu_command(status_menu::MenuCommand::TogglePause);
+        assert!(a.cfg.lock().unwrap().enabled);
+    }
+
+    #[test]
+    fn メニューから設定を開くと_edit_モードに入る() {
+        let mut a = app();
+        let outcome = a.handle_menu_command(status_menu::MenuCommand::OpenSettings);
+        assert!(outcome.redraw);
+        assert!(!outcome.config_changed);
+        assert!(a.edit_mode);
+        assert!(!a.settings_hidden);
     }
 
     #[test]

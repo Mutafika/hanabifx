@@ -541,8 +541,8 @@ pub enum ClickEffect {
     Changed,
     SwitchTab(Trigger),
     /// パネルを 1x1 click-through window に畳んで fx だけ走らせ続ける
-    /// (実装の経緯は `HanabiFx::hide_settings_window` のコメント)。 再表示の
-    /// UI は持たないので、 また編集したい時は Quit → `--edit` で再起動。
+    /// (実装の経緯は `HanabiFx::hide_settings_window` のコメント)。 再表示は
+    /// メニューバーの花火アイコンから。
     HideSettings,
     Quit,
 }

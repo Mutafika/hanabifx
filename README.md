@@ -29,7 +29,12 @@ cd hanabifx
 cargo run --release          # fx オーバーレイだけ常駐
 cargo run --release -- --edit # 設定 GUI を出す
 cargo test                    # 粒子・設定・入力判定のユニットテスト
+scripts/bundle.sh --install   # hanabifx.app を作って ~/Applications に入れて起動
 ```
+
+常駐中はメニューバーの ✨ から「設定を開く…」「一時停止」「終了」を選べる。
+`.app` で使う場合、 Accessibility の許可は hanabifx.app 自身に付ける
+(`cargo run` で動かした時はターミナル側に付く)。
 
 初回起動時に `~/Library/Application Support/hanabifx/config.toml` がデフォルト値で書き出される。
 編集後の live 反映は v0 では未対応 — 再起動で読み直す。

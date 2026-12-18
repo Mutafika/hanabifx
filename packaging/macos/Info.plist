@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>com.mutafika.hanabifx</string>
+	<key>CFBundleName</key>
+	<string>hanabifx</string>
+	<key>CFBundleDisplayName</key>
+	<string>hanabifx</string>
+	<key>CFBundleExecutable</key>
+	<string>hanabifx</string>
+	<key>CFBundleIconFile</key>
+	<string>hanabifx</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<!-- NSApplication.activate (設定パネルを前に出す) が 14.0 から。 -->
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<!-- 常駐は dock に出さない。 設定パネルを開いている間だけアプリ側が
+	     Regular に切り替えて dock icon を出す (src/main.rs set_dock_visible)。 -->
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.entertainment</string>
+</dict>
+</plist>
