@@ -49,6 +49,8 @@ pub struct Fx3DBurst {
     pub rot_axis: [f32; 3],
     /// Rotation speed in radians per second.
     pub rot_speed: f32,
+    /// 炎や煙の模様の種。 同時に出た粒が同じ形で揃わないように 1 個ごとに変える。
+    pub pattern_seed: f32,
     /// Alpha multiplier captured at spawn time from `params.opacity_3d`.
     /// Render multiplies this into the per-instance alpha so users can
     /// dial up translucent materials (Bubble / Cloud / Hologram) until
@@ -203,6 +205,7 @@ impl Fx3DState {
                 radius,
                 rot_axis,
                 rot_speed,
+                pattern_seed: self.rng.range(0.0, PATTERN_SEED_MAX),
                 opacity: params.opacity_3d,
                 color,
             });
@@ -278,6 +281,7 @@ impl Fx3DState {
                 radius,
                 rot_axis,
                 rot_speed,
+                pattern_seed: self.rng.range(0.0, PATTERN_SEED_MAX),
                 opacity: params.opacity_3d,
                 color: Color::new(rgb[0], rgb[1], rgb[2], 1.0),
             });
@@ -312,6 +316,9 @@ impl Fx3DState {
 /// 表示でも参照する。
 pub const PER_BURST_CAP_3D: usize = 8;
 
+/// 模様の種の幅。 模様 1 つの大きさ (1 前後) より十分広ければよい。
+const PATTERN_SEED_MAX: f32 = 100.0;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,6 +332,20 @@ mod tests {
         let mut s = Fx3DState::default();
         s.burst(0.0, 0.0, &params(FxMaterial::LIGHTNING, 50, 1.0));
         assert_eq!(s.bursts.len(), PER_BURST_CAP_3D);
+    }
+
+    #[test]
+    fn 模様の種は一個ごとに違い_出ている間は変わらない() {
+        let mut s = Fx3DState::default();
+        s.burst(0.0, 0.0, &params(FxMaterial::LIGHTNING, 8, 1.0));
+        let seeds = |s: &Fx3DState| s.bursts.iter().map(|b| b.pattern_seed).collect::<Vec<_>>();
+        let before = seeds(&s);
+        let mut sorted = before.clone();
+        sorted.sort_by(f32::total_cmp);
+        sorted.dedup();
+        assert_eq!(sorted.len(), before.len(), "{before:?}");
+        s.tick(0.1);
+        assert_eq!(seeds(&s), before);
     }
 
     #[test]

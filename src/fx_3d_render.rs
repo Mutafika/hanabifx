@@ -288,6 +288,7 @@ impl MaterialScene {
                     },
                     layer: murakumo::LayerInstance::none(),
                     params: b.shader_params,
+                    seed: b.pattern_seed,
                 }
             })
             .collect();
