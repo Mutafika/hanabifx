@@ -16,6 +16,8 @@
 //! 全画面 click-through 透明オーバーレイ上に乗る。
 
 use crate::config::{FxPalette, FxParams, FxShape};
+use crate::palette::pick_color;
+use crate::rng::Rng;
 use sabitori::Color;
 
 /// Hard ceiling on total live particles. Held-key auto-repeat at
@@ -73,7 +75,7 @@ impl Particle {
 #[derive(Default)]
 pub struct FxState {
     pub particles: Vec<Particle>,
-    seed: u32,
+    rng: Rng,
 }
 
 impl FxState {
@@ -113,16 +115,16 @@ impl FxState {
             } else {
                 0.5
             };
-            let jitter = self.rand_unit() - 0.5;
+            let jitter = self.rng.unit() - 0.5;
             let angle_offset = (t - 0.5) * spread_rad + jitter * 0.25;
             let angle = direction + angle_offset;
-            let speed = params.speed * (0.75 + self.rand_unit() * 0.5);
-            let radius = params.radius * (0.6 + self.rand_unit() * 0.4);
-            let color = pick_color(palette, i, t, self.next_rand());
+            let speed = params.speed * (0.75 + self.rng.unit() * 0.5);
+            let radius = params.radius * (0.6 + self.rng.unit() * 0.4);
+            let color = pick_color(palette, i, t, self.rng.next());
             let kind = resolve_shape(
                 shape,
                 default_shape_for_palette(palette),
-                self.next_rand(),
+                self.rng.next(),
                 &label_chars,
                 i,
             );
@@ -159,14 +161,6 @@ impl FxState {
             let drop_n = self.particles.len() - PARTICLE_CAP;
             self.particles.drain(0..drop_n);
         }
-    }
-
-    fn next_rand(&mut self) -> u32 {
-        self.seed = self.seed.wrapping_mul(1664525).wrapping_add(1013904223);
-        self.seed
-    }
-    fn rand_unit(&mut self) -> f32 {
-        ((self.next_rand() >> 8) & 0xFFFF) as f32 / 65535.0
     }
 }
 
@@ -213,54 +207,6 @@ pub const SWATCH_LEN: usize = 5;
 pub fn palette_swatch(palette: FxPalette) -> [Color; SWATCH_LEN] {
     std::array::from_fn(|i| pick_color(palette, i, i as f32 / SWATCH_LEN as f32, 0))
 }
-
-fn pick_color(palette: FxPalette, i: usize, t: f32, seed: u32) -> Color {
-    match palette {
-        FxPalette::Default => {
-            let idx = (i + (seed >> 24) as usize) % 5;
-            match idx {
-                0 => Color::new(1.00, 0.45, 0.55, 1.0),
-                1 => Color::new(0.40, 0.90, 0.55, 1.0),
-                2 => Color::new(0.45, 0.65, 1.00, 1.0),
-                3 => Color::new(1.00, 0.75, 0.30, 1.0),
-                _ => Color::new(0.85, 0.60, 1.00, 1.0),
-            }
-        }
-        FxPalette::Mono => Color::new(1.0, 1.0, 1.0, 1.0),
-        FxPalette::Pastel => match i % 5 {
-            0 => Color::new(0.98, 0.78, 0.86, 1.0),
-            1 => Color::new(0.82, 0.94, 0.88, 1.0),
-            2 => Color::new(0.85, 0.88, 0.97, 1.0),
-            3 => Color::new(0.98, 0.92, 0.78, 1.0),
-            _ => Color::new(0.90, 0.84, 0.96, 1.0),
-        },
-        FxPalette::Neon => match i % 5 {
-            0 => Color::new(1.0, 0.10, 0.55, 1.0),
-            1 => Color::new(0.10, 1.0, 0.60, 1.0),
-            2 => Color::new(0.20, 0.60, 1.0, 1.0),
-            3 => Color::new(1.0, 0.85, 0.05, 1.0),
-            _ => Color::new(0.75, 0.20, 1.0, 1.0),
-        },
-        FxPalette::Rainbow => hsv_to_rgb(t, 0.85, 1.0, 1.0),
-    }
-}
-
-fn hsv_to_rgb(h: f32, s: f32, v: f32, a: f32) -> Color {
-    let h6 = (h.fract() * 6.0 + 6.0) % 6.0;
-    let c = v * s;
-    let x = c * (1.0 - (h6 % 2.0 - 1.0).abs());
-    let m = v - c;
-    let (r, g, b) = match h6 as u32 {
-        0 => (c, x, 0.0),
-        1 => (x, c, 0.0),
-        2 => (0.0, c, x),
-        3 => (0.0, x, c),
-        4 => (x, 0.0, c),
-        _ => (c, 0.0, x),
-    };
-    Color::new(r + m, g + m, b + m, a)
-}
-
 
 #[cfg(test)]
 mod tests {

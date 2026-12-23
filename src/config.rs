@@ -6,7 +6,7 @@
 //! 3D (murakumo マテリアル) かを選べる。 3D 用フィールドは matcha の
 //! `[fx]` と同じ名前・既定値なので、 matcha の設定をそのまま移せる。
 
-use crate::fx_3d;
+use crate::material::FxMaterial;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -44,10 +44,10 @@ pub struct FxParams {
     /// 2D 粒子か 3D マテリアルか。 トリガごとに独立。
     #[serde(default)]
     pub render_mode: FxRenderMode,
-    /// 3D のみ: murakumo `MATERIAL_NAMES` の index (0..=26)、 27 = Boom
-    /// (複合)。 既定 14 = Lightning。
-    #[serde(default = "default_material_index")]
-    pub material_index: u32,
+    /// 3D のみ: 見た目の名前 ("hanabi" / "bubble" / "boom" …)。 昔の
+    /// `material_index = <番号>` も読む (matcha の設定もこの形)。
+    #[serde(default = "default_material", alias = "material_index")]
+    pub material: FxMaterial,
     /// 3D のみ: burst の alpha 倍率 (0.1..=3.0)。 Bubble / Cloud のような
     /// 半透明マテリアルを背景に負けないよう持ち上げる用。
     #[serde(default = "default_opacity_3d")]
@@ -76,8 +76,8 @@ fn default_lifetime() -> f32 {
 fn default_radius() -> f32 {
     6.0
 }
-fn default_material_index() -> u32 {
-    14
+fn default_material() -> FxMaterial {
+    FxMaterial::LIGHTNING
 }
 fn default_opacity_3d() -> f32 {
     1.8
@@ -99,7 +99,7 @@ impl Default for FxParams {
             shape: FxShape::default(),
             palette: FxPalette::default(),
             render_mode: FxRenderMode::default(),
-            material_index: default_material_index(),
+            material: default_material(),
             opacity_3d: default_opacity_3d(),
             hue_3d: default_hue_3d(),
         }
@@ -186,17 +186,17 @@ fn default_double_params() -> FxParams {
 
 /// Key 用デフォルト: 3D の Bubble。 押した文字を画面に出す Typed は
 /// 打鍵内容 (パスワード等) が映り得るので既定にはせず、 ユーザが選んだ時だけ。
-/// motion は Bubble のマテリアル preset に揃える。
+/// motion は Bubble に合った値に揃える。
 fn default_key_params() -> FxParams {
     let mut p = FxParams {
         count: 10,
         spread: 60.0,
         radius: 7.0,
         render_mode: FxRenderMode::Effects3D,
-        material_index: fx_3d::MATERIAL_BUBBLE,
+        material: FxMaterial::BUBBLE,
         ..FxParams::default()
     };
-    fx_3d::apply_material_preset(&mut p, fx_3d::MATERIAL_BUBBLE as usize);
+    FxMaterial::BUBBLE.apply_motion(&mut p);
     p
 }
 
@@ -325,9 +325,17 @@ mod tests {
         )
         .expect("deserialize");
         assert_eq!(cfg.mouse.render_mode, FxRenderMode::Effects3D);
-        assert_eq!(cfg.mouse.material_index, 27);
+        assert_eq!(cfg.mouse.material, FxMaterial::Boom);
         assert_eq!(cfg.mouse.opacity_3d, 2.5);
         assert_eq!(cfg.mouse.hue_3d, 0.1);
+    }
+
+    #[test]
+    fn 昔の番号で書かれた設定は_名前で書き直される() {
+        let cfg: Config = toml::from_str("[key]\nmaterial_index = 27\nspeed = 123.0").expect("deserialize");
+        let s = toml::to_string_pretty(&cfg).expect("serialize");
+        assert!(s.contains("material = \"boom\"") && !s.contains("material_index"), "{s}");
+        assert_eq!(toml::from_str::<Config>(&s).expect("deserialize"), cfg);
     }
 
     #[test]
@@ -337,9 +345,10 @@ mod tests {
             assert_eq!(p.render_mode, FxRenderMode::Particles2D);
         }
         assert_eq!(cfg.key.render_mode, FxRenderMode::Effects3D);
-        assert_eq!(cfg.key.material_index, fx_3d::MATERIAL_BUBBLE);
-        let (speed, gravity, lifetime) = fx_3d::MATERIAL_PRESETS[fx_3d::MATERIAL_BUBBLE as usize];
-        assert_eq!((cfg.key.speed, cfg.key.gravity, cfg.key.lifetime), (speed, gravity, lifetime));
+        assert_eq!(cfg.key.material, FxMaterial::BUBBLE);
+        let mut bubble = cfg.key;
+        FxMaterial::BUBBLE.apply_motion(&mut bubble);
+        assert_eq!(cfg.key, bubble, "motion は Bubble の値");
     }
 
     #[test]

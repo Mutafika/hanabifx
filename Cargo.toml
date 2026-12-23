@@ -9,7 +9,7 @@ repository = "https://github.com/Mutafika/hanabifx"
 publish = false
 
 [dependencies]
-sabitori = { git = "https://github.com/Mutafika/sabitori", tag = "v0.10.0" }
+sabitori = { git = "https://github.com/Mutafika/sabitori", tag = "v0.67.0" }
 winit = "0.30"
 raw-window-handle = "0.6"
 block2 = "0.6"
@@ -37,12 +37,16 @@ serde = { version = "1", features = ["derive"] }
 toml = "1"
 dirs = "6"
 # 3D fx (murakumo マテリアル)。 matcha と同じ組み合わせ — sabitori の
-# wgpu 24 に揃える必要があるので wgpu も直に固定する。
-seimei = { git = "https://github.com/Mutafika/seimei", tag = "v0.3.20", default-features = false }
+# wgpu 30 に揃える必要があるので wgpu も直に固定する。
+seimei = { git = "https://github.com/Mutafika/seimei", tag = "v0.6.0", default-features = false }
 murakumo = { git = "https://github.com/Mutafika/murakumo", version = "0.1" }
-wgpu = "24"
+wgpu = "30"
 glam = "0.29"
 bytemuck = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+# GPU を使うテスト (fx_3d_render) で wgpu の async を待つ
+pollster = "0.4"
 
 [profile.release]
 strip = "symbols"

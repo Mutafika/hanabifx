@@ -22,7 +22,11 @@ mod fx_3d_render;
 mod fx_input_tap;
 mod fx_particle;
 mod fx_pool;
+mod hanabi;
+mod material;
+mod palette;
 mod preview;
+mod rng;
 mod settings_ui;
 mod status_menu;
 
@@ -303,8 +307,7 @@ impl HanabiFx {
     }
 
     fn fx_overlay_view(&self) -> Element {
-        let size = self.screen_size_now();
-        self.fx.lock().map(|s| s.view_2d(size)).unwrap_or_else(|_| div())
+        self.fx.lock().map(|s| s.view_2d()).unwrap_or_else(|_| div())
     }
 }
 
@@ -373,6 +376,9 @@ impl DeclarativeApp for HanabiFx {
             backdrop_blur: None,
             backdrop_blur_top_strip_height: None,
             scene_3d: true,
+            // 花火の窓は作業中のアプリから焦点を奪わない。
+            active: false,
+            ..ExtraWindow::default()
         };
         // fx: 起動時点の画面サイズ。 ディスプレイ構成が変わったら
         // `register_display_change_observer` が `set_extra_window` で
@@ -401,7 +407,7 @@ impl DeclarativeApp for HanabiFx {
     fn view_for(&self, key: &str, _ctx: &ViewContext) -> Element {
         match key {
             FX_WINDOW_KEY => self.fx_overlay_view(),
-            PREVIEW_WINDOW_KEY => self.preview.pools().view_2d(self.preview_size()),
+            PREVIEW_WINDOW_KEY => self.preview.pools().view_2d(),
             _ => div(),
         }
     }
@@ -859,7 +865,7 @@ mod tests {
     #[test]
     fn _3d_burst_も_is_animating_に数える() {
         let mut a = app();
-        a.fx.lock().unwrap().d3.burst(10.0, 10.0, &FxParams { lifetime: 0.5, ..FxParams::default() }, 14);
+        a.fx.lock().unwrap().d3.burst(10.0, 10.0, &FxParams { lifetime: 0.5, ..FxParams::default() });
         assert!(a.is_animating());
         assert!(!a.poll_dirty(), "動いている間は is_animating の担当");
         a.tick(1.0);

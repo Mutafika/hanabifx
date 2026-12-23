@@ -64,7 +64,6 @@ feature-depth = 1
 # A list of advisory IDs to ignore. Note that ignored advisories will still
 # output a note when they are encountered.
 ignore = [
-    { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained but only used at compile time, pulled transitively via wgpu→metal; no safe upgrade available" },
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser は unmaintained だが sabitori のテキスト描画 (cosmic-text → rustybuzz) 経由の推移依存で、 上流に安全な移行先 (skrifa) がまだ無い" },
     { id = "RUSTSEC-2026-0206", reason = "rustybuzz は unmaintained だが cosmic-text がシェイピングに使っており、 上流が差し替えるまで hanabifx 側で選べない" },
 ]

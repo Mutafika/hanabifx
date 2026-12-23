@@ -30,7 +30,7 @@ impl FxPools {
     pub fn burst(&mut self, x: f32, y: f32, params: &FxParams, typed_label: Option<&str>) {
         match params.render_mode {
             FxRenderMode::Particles2D => self.d2.burst(x, y, params, typed_label),
-            FxRenderMode::Effects3D => self.d3.burst(x, y, params, params.material_index as usize),
+            FxRenderMode::Effects3D => self.d3.burst(x, y, params),
         }
     }
 
@@ -40,17 +40,18 @@ impl FxPools {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.d2.particles.is_empty() && self.d3.bursts.is_empty()
+        self.d2.particles.is_empty() && self.d3.is_empty()
     }
 
     pub fn clear(&mut self) {
         self.d2.particles.clear();
-        self.d3.bursts.clear();
+        self.d3.clear();
     }
 
-    /// 2D 粒子を `size` の箱に絶対配置で並べた Element。 3D は
+    /// 2D 粒子を窓いっぱいの箱に絶対配置で並べた Element。 箱の大きさは窓に
+    /// 任せる (画面の大きさで固定すると、 実際の窓が 1px 低くてはみ出す)。 3D は
     /// `render_extra_scene` 側で描くのでここには出ない。
-    pub fn view_2d(&self, size: (f32, f32)) -> Element {
+    pub fn view_2d(&self) -> Element {
         let particles: Vec<Element> = self
             .d2
             .particles
@@ -79,7 +80,7 @@ impl FxPools {
                 }
             })
             .collect();
-        div().w(Px(size.0)).h(Px(size.1)).children(particles)
+        div().w_full().h_full().children(particles)
     }
 }
 
@@ -99,6 +100,16 @@ mod tests {
         pools.burst(0.0, 0.0, &p3, None);
         assert!(!pools.d3.bursts.is_empty());
         assert_eq!(pools.d2.particles.len(), 3, "2D 側は増えない");
+    }
+
+    #[test]
+    fn 土台は窓の大きさに合ってはみ出さない() {
+        let mut pools = FxPools::default();
+        pools.burst(100.0, 100.0, &FxParams::default(), None);
+        for (w, h) in [(1512.0, 982.0), (1512.0, 981.0), (308.0, 220.0)] {
+            let built = sabitori::testing::layout(&pools.view_2d(), w, h);
+            assert!(built.overflows.is_empty(), "{w}x{h}: {} か所はみ出す", built.overflows.len());
+        }
     }
 
     #[test]

@@ -1,0 +1,221 @@
+//! 3D モードで選べる見た目 1 つ。
+//!
+//! murakumo のマテリアルと、 hanabifx が自前で組む複合 (花火 / Boom) を同じ
+//! 一覧で扱う。 設定ファイルには**名前**で書く — 番号だと、 murakumo に
+//! マテリアルが増えた時に自前の分とぶつかって、 保存済みの設定が別の物に化ける。
+
+use murakumo::{MATERIAL_COUNT, MATERIAL_NAMES};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::config::FxParams;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FxMaterial {
+    /// 打ち上がって開く花火 (`hanabi.rs`)。
+    Hanabi,
+    /// murakumo の `MATERIAL_NAMES` の番号。
+    Murakumo(usize),
+    /// その場で起きる爆発 (`Fx3DState::burst_boom`)。
+    Boom,
+}
+
+const HANABI_NAME: &str = "Hanabi";
+const BOOM_NAME: &str = "Boom";
+/// 名前で書くようになる前の設定ファイルで Boom が使っていた番号。
+const LEGACY_BOOM_INDEX: u64 = 27;
+/// murakumo の `ParamSpec` のうち、 hanabifx の Hue スライダーで動かす物の名前。
+const HUE_PARAM_NAME: &str = "Hue";
+
+/// 選んだ時に当てる動き `(speed, gravity, lifetime)`。 単位は `FxParams` と
+/// 同じ (px/s, px/s², s)。
+type Motion = (f32, f32, f32);
+
+/// マテリアルごとの動き。 見た目の物理に合わせる — 炎 / 煙 / 泡は昇り、
+/// 水 / 血 / 岩は速く落ち、 稲妻 / 斬撃はその場で消える。 並びは murakumo の
+/// `MATERIAL_NAMES` (数が合わなければコンパイルで止まる)。
+const MURAKUMO_MOTION: [Motion; MATERIAL_COUNT] = [
+    /*  0 Bubble    */ (150.0, -120.0, 2.0),
+    /*  1 Glass     */ (280.0,  500.0, 1.0),
+    /*  2 Portal    */ (100.0,    0.0, 0.9),
+    /*  3 Grid      */ ( 80.0,    0.0, 1.0),
+    /*  4 Water     */ (380.0,  800.0, 0.9),
+    /*  5 Fire      */ (320.0, -260.0, 0.9),
+    /*  6 Smoke     */ (120.0, -150.0, 1.8),
+    /*  7 Aurora    */ (100.0,  -50.0, 2.0),
+    /*  8 Hologram  */ (120.0,  -80.0, 1.5),
+    /*  9 Crystal   */ (340.0,  600.0, 1.0),
+    /* 10 Metal     */ (400.0,  900.0, 0.8),
+    /* 11 Neon      */ ( 80.0,    0.0, 0.7),
+    /* 12 Shield    */ ( 60.0,    0.0, 0.9),
+    /* 13 Dissolve  */ ( 90.0,  -80.0, 1.3),
+    /* 14 Lightning */ ( 50.0,    0.0, 0.35),
+    /* 15 Lava      */ (300.0,  600.0, 1.0),
+    /* 16 Ice       */ (320.0,  700.0, 0.9),
+    /* 17 Cloud     */ (100.0, -100.0, 2.0),
+    /* 18 Explosion */ (220.0,    0.0, 0.5),
+    /* 19 Tornado   */ (200.0, -200.0, 1.2),
+    /* 20 Skin      */ (260.0,  500.0, 1.0),
+    /* 21 Rock      */ (340.0,  900.0, 1.0),
+    /* 22 Field     */ ( 60.0,    0.0, 1.0),
+    /* 23 Slash     */ (600.0,    0.0, 0.25),
+    /* 24 Blood     */ (340.0,  700.0, 0.9),
+    /* 25 Summon    */ ( 80.0,    0.0, 1.0),
+    /* 26 Aura      */ ( 80.0,  -80.0, 1.5),
+];
+
+/// 花火: speed = 開く速さ、 gravity = 星の垂れ方、 lifetime = 星が燃える時間。
+const HANABI_MOTION: Motion = (520.0, 160.0, 1.5);
+/// Boom: lifetime だけが効く (爆発の長さ)。
+const BOOM_MOTION: Motion = (300.0, 0.0, 0.7);
+
+impl FxMaterial {
+    pub const BUBBLE: FxMaterial = FxMaterial::Murakumo(0);
+    pub const LIGHTNING: FxMaterial = FxMaterial::Murakumo(14);
+
+    /// 設定パネルに並べる順。
+    pub fn all() -> impl Iterator<Item = FxMaterial> {
+        std::iter::once(FxMaterial::Hanabi)
+            .chain((0..MATERIAL_COUNT).map(FxMaterial::Murakumo))
+            .chain(std::iter::once(FxMaterial::Boom))
+    }
+
+    /// 画面に出す名前。
+    pub fn label(self) -> &'static str {
+        match self {
+            FxMaterial::Hanabi => HANABI_NAME,
+            FxMaterial::Murakumo(k) => MATERIAL_NAMES.get(k).copied().unwrap_or("?"),
+            FxMaterial::Boom => BOOM_NAME,
+        }
+    }
+
+    /// 設定ファイルとボタン id に使う名前。
+    pub fn slug(self) -> String {
+        self.label().to_lowercase()
+    }
+
+    pub fn from_slug(slug: &str) -> Option<FxMaterial> {
+        Self::all().find(|m| m.label().eq_ignore_ascii_case(slug))
+    }
+
+    fn from_legacy_index(index: u64) -> Option<FxMaterial> {
+        if index == LEGACY_BOOM_INDEX {
+            return Some(FxMaterial::Boom);
+        }
+        // 当時の murakumo は 27 種なので、 Boom より後ろの番号は存在しない。
+        (index < LEGACY_BOOM_INDEX).then_some(FxMaterial::Murakumo(index as usize))
+    }
+
+    fn motion(self) -> Motion {
+        match self {
+            FxMaterial::Hanabi => HANABI_MOTION,
+            FxMaterial::Murakumo(k) => MURAKUMO_MOTION[k],
+            FxMaterial::Boom => BOOM_MOTION,
+        }
+    }
+
+    /// 動きのスライダーをこの見た目に合った値へ揃える。 count / spread /
+    /// palette は見た目と独立なので触らない。
+    pub fn apply_motion(self, params: &mut FxParams) {
+        (params.speed, params.gravity, params.lifetime) = self.motion();
+    }
+
+    /// Hue スライダーが動かす murakumo のパラメータ番号。 色相を持たない
+    /// 見た目では `None` (行ごと出さない)。
+    pub fn hue_slot(self) -> Option<usize> {
+        let FxMaterial::Murakumo(k) = self else { return None };
+        murakumo::material_params(k).iter().position(|spec| spec.name == HUE_PARAM_NAME)
+    }
+}
+
+impl Serialize for FxMaterial {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.slug())
+    }
+}
+
+/// 名前でも、 昔の番号でも読む。 知らない値は既定に落とす — ここで失敗にすると
+/// 設定ファイル全体が既定値に戻ってしまう。
+impl<'de> Deserialize<'de> for FxMaterial {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Index(u64),
+            Name(String),
+        }
+        let raw = Raw::deserialize(d)?;
+        let found = match &raw {
+            Raw::Index(i) => Self::from_legacy_index(*i),
+            Raw::Name(name) => Self::from_slug(name),
+        };
+        Ok(found.unwrap_or_else(|| {
+            let shown = match raw {
+                Raw::Index(i) => i.to_string(),
+                Raw::Name(name) => name,
+            };
+            eprintln!("[hanabifx] unknown material {shown:?} — using {}", FxMaterial::LIGHTNING.label());
+            FxMaterial::LIGHTNING
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Doc {
+        m: FxMaterial,
+    }
+
+    fn read(s: &str) -> FxMaterial {
+        toml::from_str::<Doc>(s).expect("deserialize").m
+    }
+
+    #[test]
+    fn 全部の見た目が名前で往復する() {
+        for m in FxMaterial::all() {
+            let s = toml::to_string(&Doc { m }).expect("serialize");
+            assert_eq!(read(&s), m, "{s}");
+        }
+    }
+
+    #[test]
+    fn 名前は重ならない() {
+        let mut slugs: Vec<String> = FxMaterial::all().map(FxMaterial::slug).collect();
+        let n = slugs.len();
+        slugs.sort();
+        slugs.dedup();
+        assert_eq!(slugs.len(), n);
+        assert_eq!(n, MATERIAL_COUNT + 2, "murakumo 全部 + Hanabi + Boom");
+    }
+
+    #[test]
+    fn 昔の番号も読める() {
+        assert_eq!(read("m = 0"), FxMaterial::BUBBLE);
+        assert_eq!(read("m = 14"), FxMaterial::LIGHTNING);
+        assert_eq!(read("m = 26").label(), "Aura");
+        assert_eq!(read("m = 27"), FxMaterial::Boom);
+    }
+
+    #[test]
+    fn 知らない値は既定に落ちる() {
+        assert_eq!(read("m = 99"), FxMaterial::LIGHTNING);
+        assert_eq!(read("m = \"nope\""), FxMaterial::LIGHTNING);
+    }
+
+    #[test]
+    fn 名前と番号の対応が合っている() {
+        assert_eq!(FxMaterial::BUBBLE.label(), "Bubble");
+        assert_eq!(FxMaterial::LIGHTNING.label(), "Lightning");
+    }
+
+    #[test]
+    fn hue_は_murakumo_の名前で引く() {
+        assert_eq!(FxMaterial::from_slug("fire").unwrap().hue_slot(), Some(6));
+        assert_eq!(FxMaterial::from_slug("slash").unwrap().hue_slot(), Some(0));
+        for name in ["bubble", "water", "smoke", "lava", "cloud", "explosion", "tornado", "hanabi", "boom"] {
+            assert_eq!(FxMaterial::from_slug(name).unwrap().hue_slot(), None, "{name}");
+        }
+    }
+}

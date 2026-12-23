@@ -18,7 +18,7 @@ fx 専用のプロセスに分離した。 結果として 120Hz / vsync 整列�
 ## 動作要件
 
 - macOS (Apple Silicon 推奨)
-- Rust 1.85+ (edition 2024 / sabitori の rust-version に追従)
+- Rust 1.88+ (edition 2024 / sabitori の rust-version に追従)
 - Accessibility 権限 (グローバル入力監視のため、 起動時に macOS が要求する)
 
 ## ビルド & 起動
@@ -68,20 +68,24 @@ palette = "default"   # default / mono / pastel / neon / rainbow
 # 既定: count 20、 speed 500、 radius 8、 twinkle true
 
 [key]     # キー入力
-# 既定: 3D の Bubble (material_index 0) が浮かんで消える
+# 既定: 3D の Bubble が浮かんで消える
 count = 10
 render_mode = "effects3-d"   # particles2-d / effects3-d
-material_index = 0           # murakumo のマテリアル番号 (0 = Bubble)
+material = "bubble"          # hanabi / boom / murakumo のマテリアル名
 # shape = "typed"            # 2D で押した文字を散らす (打鍵内容が画面に映る)
 ```
+
+`material = "hanabi"` は打ち上がって開く花火 (菊 → 牡丹 → 柳 → 千輪の順に回る)。
+`speed` が開く速さ、 `count` が星の数、 `lifetime` が燃える時間、 `gravity` が垂れ方。
+昔の `material_index = <番号>` もそのまま読める (次に保存した時に名前へ書き換わる)。
 
 トリガごとの完全な FxParams は [`src/config.rs`](./src/config.rs) を参照。
 
 ## 依存
 
-- [sabitori](https://github.com/Mutafika/sabitori) `v0.10.0` — wgpu の declarative UI ランタイム
+- [sabitori](https://github.com/Mutafika/sabitori) `v0.67.0` — wgpu の declarative UI ランタイム
   (tag 固定。 branch 追従だと上流の破壊的変更が `cargo update` で降ってくるため)
-- [winit](https://github.com/rust-windowing/winit) 0.30 / [wgpu](https://github.com/gfx-rs/wgpu) 24 — ウィンドウとレンダラ
+- [winit](https://github.com/rust-windowing/winit) 0.30 / [wgpu](https://github.com/gfx-rs/wgpu) 30 — ウィンドウとレンダラ
 - [objc2](https://github.com/madsmtm/objc2) 0.6 / objc2-app-kit 0.3 — NSEvent / NSWindow への型付きブリッジ
 
 配布物の帰属は [THIRD-PARTY-LICENSES.html](./THIRD-PARTY-LICENSES.html) (macOS ターゲットの
@@ -89,12 +93,12 @@ material_index = 0           # murakumo のマテリアル番号 (0 = Bubble)
 
 ## ステータス
 
-v0 段階。 単一ディスプレイのみ。 2D 粒子と 3D マテリアル (murakumo) をトリガごとに
+v0 段階。 単一ディスプレイのみ。 2D 粒子 / 3D マテリアル / 花火 (murakumo) をトリガごとに
 選べる。 multi-display / live config reload は v0.1+ で予定。
 
-粒子 1 個 = sabitori の Element 1 個で描いているので、 同時表示は 512 粒子が上限
-(`fx_particle::PARTICLE_CAP`)。 加算合成もまだ無い — 大幅に増やす / 光を重ねるには
-sabitori 側に instanced particle か blend mode の口が要る。
+2D 粒子は 1 個 = sabitori の Element 1 個なので、 同時表示は 512 個が上限
+(`fx_particle::PARTICLE_CAP`)。 花火は murakumo の `SparkPass` が全部を 1 回の描画命令で
+加算合成するので、 4096 個 (`hanabi::MAX_STARS`) まで出せる。
 
 ## License
 

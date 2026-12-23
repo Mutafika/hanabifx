@@ -16,8 +16,8 @@
 use sabitori::{div, text, Color, Element, Px};
 
 use crate::config::{Config, FxPalette, FxParams, FxRenderMode, FxShape};
-use crate::fx_3d;
 use crate::fx_particle;
+use crate::material::FxMaterial;
 
 /// 現在表示中の trigger タブ。 view 構築側が main 構造体に持つ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,7 +255,7 @@ fn left_column(cfg: &Config, active: Trigger) -> Element {
         rows.extend(
             PARAM_SPECS_3D
                 .iter()
-                .filter(|spec| spec.field != "hue" || fx_3d::material_has_hue(p.material_index))
+                .filter(|spec| spec.field != "hue" || p.material.hue_slot().is_some())
                 .map(|spec| param_row(spec, p, active)),
         );
     } else {
@@ -316,7 +316,7 @@ fn pickers(p: &FxParams, active: Trigger) -> Element {
                 )
             })),
         ),
-        FxRenderMode::Effects3D => section("Material", material_grid(p.material_index, slug)),
+        FxRenderMode::Effects3D => section("Material", material_grid(p.material, slug)),
     };
     let palette = section(
         "Palette",
@@ -343,24 +343,24 @@ fn pill_row(pills: impl Iterator<Item = Element>) -> Element {
     div().flex_row().gap(PILL_GAP).children(pills.collect::<Vec<_>>())
 }
 
-/// マテリアル (murakumo 全部 + Boom) を MATERIAL_COLS 列の格子で。
-fn material_grid(current: u32, slug: &str) -> Element {
+/// 3D の見た目 (花火 + murakumo 全部 + Boom) を MATERIAL_COLS 列の格子で。
+fn material_grid(current: FxMaterial, slug: &str) -> Element {
     let pill_w = (RIGHT_W - PILL_GAP * (MATERIAL_COLS - 1) as f32) / MATERIAL_COLS as f32;
-    let indices: Vec<u32> = (0..MATERIAL_CHOICES).collect();
-    let rows: Vec<Element> = indices
+    let materials: Vec<FxMaterial> = FxMaterial::all().collect();
+    let rows: Vec<Element> = materials
         .chunks(MATERIAL_COLS)
         .map(|chunk| {
-            pill_row(chunk.iter().map(|&i| {
+            pill_row(chunk.iter().map(|&m| {
                 div()
-                    .id(format!("p-{slug}-material-{i}"))
+                    .id(format!("p-{slug}-material-{}", m.slug()))
                     .w(Px(pill_w))
                     .h(Px(MATERIAL_PILL_H))
-                    .bg(if i == current { BTN_ACTIVE_BG } else { BTN_BG })
+                    .bg(if m == current { BTN_ACTIVE_BG } else { BTN_BG })
                     .rounded_px(5.0)
                     .flex_row()
                     .items_center()
                     .justify_center()
-                    .child(text(material_label(i)).font_size(11.0).color(TEXT))
+                    .child(text(m.label()).font_size(11.0).color(TEXT))
                     .pressable(BTN_HOVER_BG)
             }))
         })
@@ -535,9 +535,6 @@ const PALETTE_ORDER: [FxPalette; 5] = [
     FxPalette::Rainbow,
 ];
 
-/// 選べるマテリアル数 (murakumo 全部 + Boom)。
-const MATERIAL_CHOICES: u32 = fx_3d::COMBO_BOOM as u32 + 1;
-
 fn mode_slug(m: FxRenderMode) -> &'static str {
     match m {
         FxRenderMode::Particles2D => "2d",
@@ -580,16 +577,6 @@ fn find_by_slug<T: Copy>(order: &[T], slug: &str, slug_of: fn(T) -> &'static str
     order.iter().copied().find(|x| slug_of(*x) == slug)
 }
 
-/// murakumo のマテリアル名。 最後の 1 枠は hanabifx 側の複合 Boom。
-fn material_label(idx: u32) -> &'static str {
-    let i = idx as usize;
-    if i == fx_3d::COMBO_BOOM {
-        fx_3d::COMBO_BOOM_NAME
-    } else {
-        murakumo::MATERIAL_NAMES.get(i).copied().unwrap_or("?")
-    }
-}
-
 /// クリックされたボタン id を解釈して cfg を直接書き換え、 呼び出し側が
 /// 引き受ける後始末を [`ClickEffect`] で返す。 id の形は
 /// `tab-<trigger>` / `p-<trigger>-<field>[-<action>]` / `enabled` /
@@ -617,8 +604,8 @@ pub fn handle_click(id: &str, cfg: &mut Config, active: Trigger) -> ClickEffect 
         return ClickEffect::None;
     };
     // 形式: p-<trigger>-<field>-<action>
-    // action は数値 param なら dec / inc、 選択肢なら選んだ値の slug
-    // (material は index)。 例: p-mouse-speed-inc / p-key-shape-star
+    // action は数値 param なら dec / inc、 選択肢なら選んだ値の slug。
+    // 例: p-mouse-speed-inc / p-key-shape-star
     let mut parts = rest.splitn(3, '-');
     let trig = parts.next().and_then(Trigger::from_slug);
     let field = parts.next().unwrap_or("");
@@ -642,17 +629,17 @@ pub fn handle_click(id: &str, cfg: &mut Config, active: Trigger) -> ClickEffect 
             Some(pal) => p.palette = pal,
             None => return ClickEffect::None,
         },
-        "material" => match action.parse::<u32>() {
-            Ok(i) if i < MATERIAL_CHOICES => {
+        "material" => match FxMaterial::from_slug(action) {
+            Some(m) => {
                 // マテリアルの物理 (炎は昇る、 岩は落ちる…) に motion を
                 // 合わせる。 同じものを押し直しただけなら、 手で詰めた
                 // motion を消さないよう触らない。
-                if p.material_index != i {
-                    p.material_index = i;
-                    fx_3d::apply_material_preset(p, i as usize);
+                if p.material != m {
+                    p.material = m;
+                    m.apply_motion(p);
                 }
             }
-            _ => return ClickEffect::None,
+            None => return ClickEffect::None,
         },
         _ => {
             let dir = match action {
@@ -822,35 +809,34 @@ mod tests {
     }
 
     #[test]
-    fn material_は_boom_まで選べて_preset_を当てる() {
-        let mut c = cfg();
-        c.mouse.material_index = 0;
-        let boom = format!("p-mouse-material-{}", fx_3d::COMBO_BOOM);
-        let _ = handle_click(&boom, &mut c, Trigger::Mouse);
-        assert_eq!(c.mouse.material_index as usize, fx_3d::COMBO_BOOM);
-        assert_eq!(material_label(c.mouse.material_index), "Boom");
-        let _ = handle_click("p-mouse-material-0", &mut c, Trigger::Mouse);
-        assert_eq!(c.mouse.material_index, 0);
-        let (speed, gravity, lifetime) = fx_3d::MATERIAL_PRESETS[0];
-        assert_eq!((c.mouse.speed, c.mouse.gravity, c.mouse.lifetime), (speed, gravity, lifetime));
+    fn material_は全部選べて動きも揃う() {
+        for m in FxMaterial::all() {
+            let mut c = cfg();
+            // 既定 (Lightning) を押しても変わらないので、 別の物から始める。
+            c.mouse.material = if m == FxMaterial::BUBBLE { FxMaterial::Boom } else { FxMaterial::BUBBLE };
+            let _ = handle_click(&format!("p-mouse-material-{}", m.slug()), &mut c, Trigger::Mouse);
+            assert_eq!(c.mouse.material, m);
+            let mut expected = c.mouse;
+            m.apply_motion(&mut expected);
+            assert_eq!(c.mouse, expected, "{}", m.label());
+        }
     }
 
     #[test]
     fn 同じ_material_を押し直しても手で詰めた_motion_は残す() {
         let mut c = cfg();
-        let _ = handle_click("p-mouse-material-0", &mut c, Trigger::Mouse);
+        let _ = handle_click("p-mouse-material-bubble", &mut c, Trigger::Mouse);
         let _ = handle_click("p-mouse-speed-inc", &mut c, Trigger::Mouse);
         let tuned = c.mouse.speed;
-        let _ = handle_click("p-mouse-material-0", &mut c, Trigger::Mouse);
+        let _ = handle_click("p-mouse-material-bubble", &mut c, Trigger::Mouse);
         assert_eq!(c.mouse.speed, tuned);
     }
 
     #[test]
-    fn 範囲外の_material_は無視する() {
+    fn 知らない選択肢は無視する() {
         let mut c = cfg();
         let before = c;
-        let out = format!("p-mouse-material-{MATERIAL_CHOICES}");
-        for id in [out.as_str(), "p-mouse-material-x", "p-mouse-shape-nope", "p-mouse-mode-4d"] {
+        for id in ["p-mouse-material-", "p-mouse-material-27", "p-mouse-material-x", "p-mouse-shape-nope", "p-mouse-mode-4d"] {
             assert_eq!(handle_click(id, &mut c, Trigger::Mouse), ClickEffect::None, "id={id}");
         }
         assert_eq!(c, before);
@@ -871,7 +857,7 @@ mod tests {
         for mode in MODE_ORDER {
             // 3D は Hue 行が出る material で (行数が一番多い)。
             c.mouse.render_mode = mode;
-            c.mouse.material_index = 0;
+            c.mouse.material = FxMaterial::LIGHTNING;
             let built = sabitori::testing::layout(&view(&c, Trigger::Mouse), PANEL_W, PANEL_H);
             out.extend(built.hit_regions.iter().filter_map(|r| {
                 let id = r.id.clone()?;
@@ -911,8 +897,8 @@ mod tests {
     #[test]
     fn マテリアルは全部ボタンになる() {
         let ids = laid_out_ids();
-        for i in 0..MATERIAL_CHOICES {
-            let id = format!("p-mouse-material-{i}");
+        for m in FxMaterial::all() {
+            let id = format!("p-mouse-material-{}", m.slug());
             assert!(ids.iter().any(|(x, ..)| *x == id), "{id}");
         }
     }

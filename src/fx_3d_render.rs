@@ -1,15 +1,22 @@
-//! GPU side of the 3D fx: a seimei renderer (icosphere mesh + camera +
-//! lights) plus a murakumo `MaterialPass`, drawn into the fx extra
-//! window through sabitori's `render_extra_scene` hook.
+//! GPU side of the 3D fx, drawn into the fx extra window through
+//! sabitori's `render_extra_scene` hook. Two independent halves share
+//! one render pass and one camera:
 //!
-//! Built lazily — the first frame that actually has a 3D burst — so a
-//! 2D-only setup never allocates the renderer or compiles the 27
-//! material pipelines.
+//! - [`MaterialScene`]: a seimei renderer (icosphere mesh + lights)
+//!   plus a murakumo `MaterialPass` for the ray-marched spheres
+//! - murakumo's `SparkPass` for the fireworks (`hanabi.rs`)
+//!
+//! Each is built lazily on the first frame that needs it, so a 2D-only
+//! setup never touches the GPU here and a fireworks-only setup never
+//! compiles the 27-material uber shader.
 
 use std::sync::Arc;
 
+use murakumo::{Spark, SparkPass};
+
 use crate::config::{Config, FxRenderMode};
-use crate::fx_3d::{Fx3DState, HUE_PARAM_INDEX};
+use crate::fx_3d::Fx3DState;
+use crate::material::FxMaterial;
 
 /// Screen scale of the 3D scene: one world unit = this many logical px
 /// on the z=0 plane. The murakumo shaders ray-march a unit sphere, so a
@@ -32,6 +39,10 @@ const INSTANCE_ROUGHNESS: f32 = 0.4;
 /// fog and read `material.x` as a per-instance clock (the burst's age)
 /// instead of global time, so every burst animates from phase 0.
 const INSTANCE_MODE_PER_BURST_TIME: f32 = -1.0;
+
+/// 火花が下のデスクトップを隠す量。 小さいと白いウィンドウの上で色が飛び、
+/// 1 に近いほど火花どうしの重なりが光らなくなる。
+const SPARK_COVERAGE: f32 = 0.8;
 
 /// Explosion (18) tuning for the composite Boom. Param slots:
 /// 0 = Force, 1 = Heat, 2 = Speed, 3 = Smoke.
@@ -65,39 +76,81 @@ impl GpuHandles {
 }
 
 /// 3D を描く extra window 1 枚ぶんの GPU 状態。 fx 全画面とプレビューの
-/// 2 枚が同じ手順 (setup で handle を覚える → 初めて描く時に renderer を
-/// 作る → resize に追従) を踏むので、 ここにまとめる。
+/// 2 枚が同じ手順 (setup で handle を覚える → 初めて描く時に作る → resize に
+/// 追従) を踏むので、 ここにまとめる。
 #[derive(Default)]
 pub struct SceneSlot {
     gpu: Option<GpuHandles>,
-    /// 最初に 3D burst を描く時に初めて作る (2D だけなら一生 None)。
-    renderer: Option<Fx3dRenderer>,
+    /// 球のマテリアル。 初めて球を描く時に作る。
+    materials: Option<MaterialScene>,
+    /// 花火の火花。 初めて花火を描く時に作る。
+    sparks: Option<SparkPass>,
+    /// 毎フレーム詰め直す火花の列 (確保し直さないよう使い回す)。
+    spark_buf: Vec<Spark>,
 }
 
 impl SceneSlot {
-    /// window が (作り直しを含めて) できた時。 前の window の renderer は
+    /// window が (作り直しを含めて) できた時。 前の window の GPU 資源は
     /// 別 surface 向けなので捨てる。
     pub fn setup(&mut self, ctx: &sabitori::GpuContext) {
-        *self = Self { gpu: Some(GpuHandles::from_ctx(ctx)), renderer: None };
+        *self = Self { gpu: Some(GpuHandles::from_ctx(ctx)), ..Self::default() };
     }
 
     pub fn resize(&mut self, ctx: &sabitori::GpuContext) {
         self.gpu = Some(GpuHandles::from_ctx(ctx));
-        if let Some(r) = self.renderer.as_mut() {
-            r.resize(ctx.surface_width, ctx.surface_height);
+        if let Some(m) = self.materials.as_mut() {
+            m.renderer.resize(ctx.surface_width, ctx.surface_height);
         }
     }
 
     pub fn render(&mut self, ctx: &mut sabitori::SceneRenderContext, state: &Fx3DState, cfg: &Config) {
-        if state.bursts.is_empty() {
+        if state.is_empty() {
             return;
         }
-        if self.renderer.is_none() {
-            let Some(gpu) = self.gpu.as_ref() else { return };
-            self.renderer = Fx3dRenderer::new(gpu);
+        let view = View::new(ctx);
+        if !state.bursts.is_empty() && self.materials.is_none() {
+            self.materials = self.gpu.as_ref().and_then(MaterialScene::new);
         }
-        if let Some(r) = self.renderer.as_mut() {
-            r.render(ctx, state, cfg);
+        self.spark_buf.clear();
+        state.hanabi.collect_sparks(|p| view.to_world(p).to_array(), 1.0 / WORLD_PX_PER_UNIT, &mut self.spark_buf);
+
+        let (device, queue) = (ctx.device, ctx.queue);
+        let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("hanabifx-3d"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: ctx.surface_view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    // Transparent so the desktop shows through the overlay.
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: ctx.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        if let Some(m) = self.materials.as_mut().filter(|_| !state.bursts.is_empty()) {
+            m.render(device, queue, &mut pass, &view, state, cfg);
+        }
+        // 火花は最後。 深度を書かないので球の後ろには隠れ、 手前では重なって光る。
+        if !self.spark_buf.is_empty() {
+            let sparks = self.sparks.get_or_insert_with(|| {
+                let mut sparks = SparkPass::new(device, ctx.surface_format, Some(ctx.depth_format));
+                sparks.set_coverage(SPARK_COVERAGE);
+                sparks
+            });
+            sparks.update_camera(queue, view.view_proj().to_cols_array_2d(), view.eye.to_array());
+            sparks.render(device, queue, &mut pass, &self.spark_buf);
         }
     }
 
@@ -107,14 +160,41 @@ impl SceneSlot {
     }
 }
 
-pub struct Fx3dRenderer {
+/// 1 フレームぶんのカメラと、 論理 px → world の換算。
+struct View {
+    logical: (f32, f32),
+    view: glam::Mat4,
+    proj: glam::Mat4,
+    eye: glam::Vec3,
+}
+
+impl View {
+    /// ctx is in physical px; bursts were recorded in logical px.
+    fn new(ctx: &sabitori::SceneRenderContext) -> Self {
+        let logical = (ctx.width as f32 / ctx.scale_factor, ctx.height as f32 / ctx.scale_factor);
+        let (view, proj, eye) = camera(logical.0, logical.1);
+        Self { logical, view, proj, eye }
+    }
+
+    fn view_proj(&self) -> glam::Mat4 {
+        self.proj * self.view
+    }
+
+    /// `[x, y, z]` は論理 px (左上原点、 y 下向き、 z は手前が正)。
+    fn to_world(&self, [x, y, z]: [f32; 3]) -> glam::Vec3 {
+        glam::vec3(x - self.logical.0 / 2.0, self.logical.1 / 2.0 - y, z) / WORLD_PX_PER_UNIT
+    }
+}
+
+/// 球のマテリアル一式。
+struct MaterialScene {
     renderer: seimei::Renderer,
     mat_pass: murakumo::MaterialPass,
     started_at: std::time::Instant,
 }
 
-impl Fx3dRenderer {
-    pub fn new(gpu: &GpuHandles) -> Option<Self> {
+impl MaterialScene {
+    fn new(gpu: &GpuHandles) -> Option<Self> {
         let mut renderer = match seimei::Renderer::new(
             gpu.device.clone(),
             gpu.queue.clone(),
@@ -156,33 +236,30 @@ impl Fx3dRenderer {
         Some(Self { renderer, mat_pass, started_at: std::time::Instant::now() })
     }
 
-    pub fn resize(&mut self, width: u32, height: u32) {
-        self.renderer.resize(width, height);
-    }
-
-    pub fn render(&mut self, ctx: &mut sabitori::SceneRenderContext, state: &Fx3DState, cfg: &Config) {
-        if state.bursts.is_empty() {
-            return;
-        }
+    fn render(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        view: &View,
+        state: &Fx3DState,
+        cfg: &Config,
+    ) {
         let Some(mesh) = self.renderer.get_mesh(SPHERE_MESH) else {
             return;
         };
 
-        // ctx is in physical px; bursts were recorded in logical px.
-        let logical_w = ctx.width as f32 / ctx.scale_factor;
-        let logical_h = ctx.height as f32 / ctx.scale_factor;
-        let (view, proj, eye) = camera(logical_w, logical_h);
         let cam_uniform = seimei::CameraUniform {
-            view_proj: (proj * view).to_cols_array_2d(),
-            view: view.to_cols_array_2d(),
-            position: [eye.x, eye.y, eye.z, 1.0],
+            view_proj: view.view_proj().to_cols_array_2d(),
+            view: view.view.to_cols_array_2d(),
+            position: [view.eye.x, view.eye.y, view.eye.z, 1.0],
             clip_min: [0.0; 4],
             clip_max: [0.0; 4],
             // seimei 0.3 appended fog / fx / skin / resolution slots that
             // the murakumo WGSL never reads; zero is "off" for all of them.
             ..bytemuck::Zeroable::zeroed()
         };
-        self.mat_pass.update_camera(ctx.queue, &cam_uniform, self.started_at.elapsed().as_secs_f32());
+        self.mat_pass.update_camera(queue, &cam_uniform, self.started_at.elapsed().as_secs_f32());
 
         // Material params are global per material, so two triggers on
         // the same material with different hues: last one wins.
@@ -190,22 +267,17 @@ impl Fx3dRenderer {
             if p.render_mode != FxRenderMode::Effects3D {
                 continue;
             }
-            let mat = p.material_index as usize;
-            if let Some(Some(hue_slot)) = HUE_PARAM_INDEX.get(mat).copied() {
-                self.mat_pass.set_param(mat, hue_slot as usize, p.hue_3d);
+            if let (FxMaterial::Murakumo(k), Some(slot)) = (p.material, p.material.hue_slot()) {
+                self.mat_pass.set_param(k, slot, p.hue_3d);
             }
         }
-        self.mat_pass.upload_params(ctx.queue);
+        self.mat_pass.upload_params(queue);
 
         let draws: Vec<murakumo::MaterialDraw> = state
             .bursts
             .iter()
             .map(|b| {
-                let world = glam::vec3(
-                    (b.pos.0 - logical_w / 2.0) / WORLD_PX_PER_UNIT,
-                    (logical_h / 2.0 - b.pos.1) / WORLD_PX_PER_UNIT,
-                    b.z,
-                );
+                let world = view.to_world([b.pos.0, b.pos.1, b.z * WORLD_PX_PER_UNIT]);
                 // Spinning about a random axis is what sells "3D ball,
                 // not a sticker" as the procedural pattern sweeps across.
                 let rot = glam::Quat::from_axis_angle(glam::Vec3::from(b.rot_axis), b.angle());
@@ -228,29 +300,7 @@ impl Fx3dRenderer {
             })
             .collect();
 
-        let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("hanabifx-3d"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: ctx.surface_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    // Transparent so the desktop shows through the overlay.
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: ctx.depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            occlusion_query_set: None,
-            timestamp_writes: None,
-        });
-        self.mat_pass.render(ctx.device, ctx.queue, &mut pass, &draws);
+        self.mat_pass.render(device, queue, pass, &draws);
     }
 }
 
@@ -268,6 +318,177 @@ fn camera(logical_w: f32, logical_h: f32) -> (glam::Mat4, glam::Mat4, glam::Vec3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const W: u32 = 640;
+    const H: u32 = 400;
+    const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
+    const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+    /// 本番と同じ `SceneSlot::render` を画面外のテクスチャに通す。
+    struct Offscreen {
+        gpu: sabitori::GpuContext,
+        slot: SceneSlot,
+    }
+
+    impl Offscreen {
+        fn new() -> Option<Self> {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            let options = wgpu::RequestAdapterOptions::default();
+            let Ok(adapter) = pollster::block_on(instance.request_adapter(&options)) else {
+                eprintln!("GPU アダプタが無いのでスキップ");
+                return None;
+            };
+            let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).ok()?;
+            let gpu = sabitori::GpuContext {
+                device: Arc::new(device),
+                queue: Arc::new(queue),
+                surface_format: FORMAT,
+                depth_format: DEPTH,
+                surface_width: W,
+                surface_height: H,
+                scale_factor: 1.0,
+            };
+            let mut slot = SceneSlot::default();
+            slot.setup(&gpu);
+            Some(Self { gpu, slot })
+        }
+
+        /// 描いて BGRA を返す。
+        fn draw(&mut self, state: &Fx3DState) -> Vec<[u8; 4]> {
+            let size = wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 };
+            let texture = |format, usage| {
+                self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                    label: None,
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | usage,
+                    view_formats: &[],
+                })
+            };
+            let color = texture(FORMAT, wgpu::TextureUsages::COPY_SRC);
+            let depth = texture(DEPTH, wgpu::TextureUsages::empty());
+            // 640 * 4 = 2560 で 256 バイト境界に揃っている。
+            let row = W * 4;
+            let readback = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: (row * H) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+            let mut ctx = sabitori::SceneRenderContext {
+                device: &self.gpu.device,
+                queue: &self.gpu.queue,
+                encoder: &mut encoder,
+                surface_view: &color.create_view(&Default::default()),
+                depth_view: &depth.create_view(&Default::default()),
+                surface_format: FORMAT,
+                depth_format: DEPTH,
+                width: W,
+                height: H,
+                scale_factor: 1.0,
+            };
+            self.slot.render(&mut ctx, state, &Config::default());
+            encoder.copy_texture_to_buffer(
+                color.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
+                },
+                size,
+            );
+            self.gpu.queue.submit([encoder.finish()]);
+            readback.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+            self.gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+            let data = readback.slice(..).get_mapped_range().expect("mapped");
+            data.chunks_exact(4).map(|p| [p[0], p[1], p[2], p[3]]).collect()
+        }
+    }
+
+    fn params(material: FxMaterial) -> crate::config::FxParams {
+        let mut p = crate::config::FxParams {
+            render_mode: FxRenderMode::Effects3D,
+            material,
+            ..Default::default()
+        };
+        material.apply_motion(&mut p);
+        p
+    }
+
+    /// 光っている画素の重心と数。
+    fn lit(img: &[[u8; 4]]) -> ((f32, f32), usize) {
+        let (mut x, mut y, mut n) = (0.0, 0.0, 0);
+        for (i, p) in img.iter().enumerate() {
+            if p[..3].iter().any(|&c| c > 40) {
+                x += (i as u32 % W) as f32;
+                y += (i as u32 / W) as f32;
+                n += 1;
+            }
+        }
+        ((x / n.max(1) as f32, y / n.max(1) as f32), n)
+    }
+
+    #[test]
+    fn 花火は頂点を中心に開いて_最後は何も残らない() {
+        let Some(mut off) = Offscreen::new() else { return };
+        let mut state = Fx3DState::default();
+        state.burst(320.0, 380.0, &params(FxMaterial::Hanabi));
+        state.tick(0.2);
+        let (_, rocket) = lit(&off.draw(&state));
+        assert!(rocket > 0, "打ち上げの玉が見える");
+        for _ in 0..30 {
+            state.tick(1.0 / 60.0);
+        }
+        let ((x, y), bloom) = lit(&off.draw(&state));
+        assert!(bloom > rocket * 20, "開くと広がる {rocket} → {bloom}");
+        assert!((x - 320.0).abs() < 20.0 && (y - 170.0).abs() < 40.0, "中心 ({x}, {y})");
+        assert!(off.slot.materials.is_none(), "花火だけなら球のシェーダは作らない");
+        for _ in 0..300 {
+            state.tick(1.0 / 60.0);
+        }
+        assert!(state.is_empty());
+    }
+
+    #[test]
+    fn 球と花火が同じ画面に描ける() {
+        let Some(mut off) = Offscreen::new() else { return };
+        let mut state = Fx3DState::default();
+        // 左に球、 右の上端近くで花火 (その場で開く)。
+        state.burst(100.0, 200.0, &params(FxMaterial::BUBBLE));
+        state.burst(500.0, 100.0, &params(FxMaterial::Hanabi));
+        for _ in 0..12 {
+            state.tick(1.0 / 60.0);
+        }
+        let img = off.draw(&state);
+        let half = |left: bool| {
+            let side = img.iter().enumerate().filter(|(i, _)| ((*i as u32 % W) < W / 2) == left);
+            side.filter(|(_, p)| p[..3].iter().any(|&c| c > 20)).count()
+        };
+        assert!(half(true) > 100 && half(false) > 100, "左 {} 右 {}", half(true), half(false));
+    }
+
+    /// 目で見るための書き出し。 `HANABIFX_SNAPSHOT_DIR=<dir> cargo test -- --ignored 花火の見た目`
+    #[test]
+    #[ignore = "見た目の確認用 (画像を書き出すだけ)"]
+    fn 花火の見た目を書き出す() {
+        let dir = std::env::var("HANABIFX_SNAPSHOT_DIR").expect("HANABIFX_SNAPSHOT_DIR");
+        let mut off = Offscreen::new().expect("gpu");
+        let mut state = Fx3DState::default();
+        for shell in 0..4 {
+            state.burst(320.0, 390.0, &params(FxMaterial::Hanabi));
+            for frame in 1..=150 {
+                state.tick(1.0 / 60.0);
+                if [18, 36, 60, 90].contains(&frame) {
+                    let bytes: Vec<u8> = off.draw(&state).into_iter().flatten().collect();
+                    std::fs::write(format!("{dir}/shell{shell}_f{frame:03}.bgra"), bytes).expect("write");
+                }
+            }
+            state.clear();
+        }
+    }
 
     #[test]
     fn 画面の四隅が_z0_平面の端に写る() {
