@@ -1,85 +1,84 @@
 //! 花火: 打ち上げ → 開花 → (千輪だけ) 燃え尽きた先でもう一度開く。
 //!
-//! 位置は「生まれた点 + 初速」 から式で直接求める。 履歴を持たずに少し前の
-//! 位置も出せるので、 尾の火の粉 ([`embers`]) も毎フレーム式から起こせる。
-//! 絵は 3 層: 星の頭 (短い光の筋)、 火の粉、 広くにじむ光と煙 ([`Glow`])。 どれも
-//! murakumo の `Spark` として 1 回の描画命令で出す。 座標は論理 px (左上原点、
-//! y は下向き、 z は手前が正)。
+//! ここが持つのは燃えている星だけ。 星がこぼす火の粉と、 光のにじみ・白飛びは
+//! murakumo の `EmberPass` / `GlowPass` が GPU で作るので、 星ごとの光り方と
+//! 火の粉の性格を [`Emitter`] として渡す。 座標は論理 px (左上原点、 y は下向き、
+//! z は手前が正)。
 
-mod embers;
 mod style;
 
-use murakumo::Spark;
+use murakumo::Emitter;
 
-use crate::config::FxParams;
+use crate::config::{FxPalette, FxParams};
 use crate::palette::pick_color;
 use crate::rng::Rng;
-use embers::{hash, Ember, Lit, Source};
-use style::{Style, ROCKET_EMBERS, STYLES};
+use style::{Ember, Style, COMBOS, FLORET, FLORETS, GOLD, IGNITION, ROCKET_EMBER, STYLES};
 
 type Vec3 = [f32; 3];
 
 /// `params.count` 1 つあたりの星の数。 スライダーは 2D 粒子と共用 (1..=50) で、
 /// 花火の星としてはそのままだと少なすぎる。
-const STARS_PER_COUNT: usize = 18;
+const STARS_PER_COUNT: f32 = 18.0;
 const MAX_STARS_PER_SHELL: usize = 480;
 /// 同時に生きられる星の数。 超えたら古い方から捨てる。
 const MAX_STARS: usize = 4096;
-/// 同時に描く火の粉の数の目安。 超えそうなら全体を同じ割合で間引く。
-const MAX_EMBERS: f32 = 16_000.0;
-/// 同時に残す光と煙の数。 1 つの面積が大きいので少なめにする。
-const MAX_GLOWS: usize = 96;
 
 /// 打ち上げの高さと、 その高さを昇りきる時間。 低い時は時間も縮める。
 const RISE_PX: f32 = 220.0;
-const RISE_S: f32 = 0.55;
+const RISE_S: f32 = 0.6;
 /// 開く位置をこれより画面の上端に近づけない。
 const TOP_MARGIN_PX: f32 = 90.0;
 /// これより低くしか上がれないなら、 昇らせずその場で開く。
 const MIN_RISE_PX: f32 = 30.0;
-
-/// 金色 (打ち上げの尾 / 錦冠 / 千輪の親)。 linear。
-const GOLD: Vec3 = [1.0, 0.50, 0.13];
-const WHITE: Vec3 = [1.0, 0.95, 0.85];
-const ROCKET_WIDTH_PX: f32 = 7.0;
-const ROCKET_BLUR_S: f32 = 0.05;
+const ROCKET_WIDTH_PX: f32 = 1.8;
+const ROCKET_HEAD: f32 = 5.0;
 
 /// 芯 (内側の輪) に回す星の割合と、 外側に対する速さ。
 const CORE_SHARE: f32 = 0.3;
 const CORE_SPEED: f32 = 0.5;
-/// 星ごとの速さ / 寿命のばらつき。
-const SPEED_JITTER: (f32, f32) = (0.92, 1.06);
-const LIFE_JITTER: (f32, f32) = (0.82, 1.12);
+/// 星ごとの速さ / 寿命 / 明るさのばらつき。
+const SPEED_JITTER: (f32, f32) = (0.90, 1.05);
+const LIFE_JITTER: (f32, f32) = (0.72, 1.12);
+const HEAD_JITTER: (f32, f32) = (0.55, 1.35);
 /// 星の向きを、 むらなく並べた所からずらす量。 揃いすぎると作り物に見える。
 const DIRECTION_JITTER: f32 = 0.10;
 /// 隣り合う星の角度をずらす量 (黄金角)。 球面にむらなく散る。
 const GOLDEN_ANGLE: f32 = 2.399_963;
-/// 火の粉を落とすのをやめる所 (寿命に対する比)。 止まりかけの星が同じ所に落とし
-/// 続けて、 塊に見えるのを避ける。
-const EMBERS_UNTIL: f32 = 0.8;
+
+/// 動きのぶれとして引く長さ (秒)。 およそ 1 フレーム強。
+const BLUR_S: f32 = 0.022;
+/// 火の粉が星の勢いを引き継ぐ割合。
+const INHERIT: f32 = 0.22;
+/// 開いた直後の白い炎から、 星の色が出きるまでの時間 (秒)。
+const IGNITION_S: f32 = 0.16;
 /// 色が変わり始める / 変わり終わる所 (寿命に対する比)。
-const COLOR_CHANGE: (f32, f32) = (0.42, 0.62);
-/// 奥の星の明るさ (手前を 1 として)。 丸い玉に見せるための差。
-const FAR_BRIGHTNESS: f32 = 0.45;
-
-/// 千輪で、 1 つの星が開き直す時の子の数・速さ・寿命 (親に対する比)。
-const BLOOM_STARS: usize = 16;
-const BLOOM_SPEED: f32 = 0.30;
-const BLOOM_LIFE: f32 = 1.0;
-const BLOOM_HEAD: f32 = 1.3;
-const BLOOM_WIDTH_PX: f32 = 7.0;
-/// 開き直す花火は星を減らす (子の分だけ増えるので)。
-const BLOOM_PARENT_SHARE: f32 = 0.18;
-/// 開き直す時の小さな閃光の半径と長さ。
-const BLOOM_FLASH_PX: f32 = 34.0;
-const BLOOM_FLASH_S: f32 = 0.16;
-
-/// 煙の数と、 開いた輪に対する散らばり。
-const SMOKE_PUFFS: usize = 5;
-const SMOKE_SPREAD: f32 = 0.45;
+const COLOR_CHANGE: (f32, f32) = (0.40, 0.58);
+/// 頭が消え始める所 (寿命に対する比)。
+const FADE_FROM: f32 = 0.75;
+/// 頭のちらつきの速さ (1/s)。
+const FLICKER_HZ: f32 = 34.0;
 
 /// `opacity_3d` の既定 (1.8) で明るさがちょうど 1 になる割り算。
 const OPACITY_UNIT: f32 = 1.8;
+
+/// 論理 px から world への換算。
+#[derive(Clone, Copy)]
+pub struct ToWorld {
+    /// world の原点に来る点 (画面の中央)。
+    pub center: (f32, f32),
+    pub per_px: f32,
+}
+
+impl ToWorld {
+    pub fn point(&self, [x, y, z]: Vec3) -> Vec3 {
+        self.vector([x - self.center.0, y - self.center.1, z])
+    }
+
+    /// 向きと長さだけの量。 world は y が上向き。
+    pub fn vector(&self, [x, y, z]: Vec3) -> Vec3 {
+        scale([x, -y, z], self.per_px)
+    }
+}
 
 /// 昇っている玉。 開いた後も、 こぼした火の粉が消えるまで残す。
 struct Shell {
@@ -95,22 +94,36 @@ struct Shell {
 }
 
 impl Shell {
-    /// `age` 秒後の位置。 頂点で速さが 0 になるよう減速しながら昇る。
-    fn pos(&self, age: f32) -> Vec3 {
-        // その場で開く玉は rise_s が 0 (割ると NaN になって何も映らない)。
-        if self.rise_s <= 0.0 {
-            return [self.x, self.y, 0.0];
-        }
-        let left = 1.0 - (age / self.rise_s).clamp(0.0, 1.0);
-        [self.x, self.y - self.rise_px * (1.0 - left * left), 0.0]
+    fn alive(&self) -> bool {
+        !self.opened || (self.rise_px > 0.0 && self.age < self.rise_s + ROCKET_EMBER.life)
     }
 
-    fn alive(&self) -> bool {
-        !self.opened || (self.rise_px > 0.0 && self.age < self.rise_s + ROCKET_EMBERS.life)
+    /// 開く所。
+    fn apex(&self) -> Vec3 {
+        [self.x, self.y - self.rise_px, 0.0]
+    }
+
+    /// 頂点で速さが 0 になるよう減速しながら昇る光。
+    fn emitter(&self, to: &ToWorld) -> Emitter {
+        let gain = opacity(&self.params);
+        let up = 2.0 * self.rise_px / self.rise_s;
+        Emitter {
+            origin: to.point([self.x, self.y, 0.0]),
+            drag: 0.0,
+            velocity: to.vector([0.0, -up, 0.0]),
+            gravity: to.vector([0.0, up / self.rise_s, 0.0]),
+            age: self.age,
+            burn_s: self.rise_s,
+            shed_s: self.rise_s,
+            head_color: scale(IGNITION, ROCKET_HEAD * gain),
+            head_width: ROCKET_WIDTH_PX * to.per_px,
+            seed: self.serial as u32,
+            ..shedding(&ROCKET_EMBER, gain, to)
+        }
     }
 }
 
-/// 燃えている星 1 つ。 燃え尽きた後も、 落とした火の粉が消えるまで残す。
+/// 燃えている星 1 つ。 燃え尽きた後も、 こぼした火の粉が消えるまで残す。
 #[derive(Clone)]
 struct Star {
     origin: Vec3,
@@ -119,12 +132,15 @@ struct Star {
     gravity: f32,
     age: f32,
     life: f32,
-    blur_s: f32,
     width_px: f32,
-    /// 燃え始めと、 色が変わった後の色。
+    /// 前半と後半の色。
     colors: [Vec3; 2],
-    brightness: f32,
-    embers: Option<&'static Ember>,
+    /// 頭の明るさと、 火の粉の明るさの倍率。
+    head: f32,
+    gain: f32,
+    ember: &'static Ember,
+    /// 火の粉をこぼし続ける長さ (秒)。
+    shed_s: f32,
     twinkle: bool,
     blooms_again: bool,
     /// ちらつきと火の粉の乱数の種。
@@ -133,6 +149,7 @@ struct Star {
 
 impl Star {
     /// 空気抵抗と重力を受けた `age` 秒後の位置 (`dv/dt = g - k v` の解)。
+    /// murakumo の ember.wgsl が描く位置と同じ式。
     fn pos(&self, age: f32) -> Vec3 {
         let t = age.max(0.0);
         let glide = (1.0 - (-self.drag * t).exp()) / self.drag;
@@ -144,20 +161,33 @@ impl Star {
         ]
     }
 
-    fn color(&self) -> Vec3 {
-        let u = self.age / self.life;
-        mix(self.colors[0], self.colors[1], smoothstep(COLOR_CHANGE.0, COLOR_CHANGE.1, u))
+    /// 頭の光。 白く着火してから色が出て、 途中で変わり、 終わり際に消える。
+    fn head_light(&self) -> Vec3 {
+        let u = (self.age / self.life).clamp(0.0, 1.0);
+        let color = mix(self.colors[0], self.colors[1], smoothstep(COLOR_CHANGE.0, COLOR_CHANGE.1, u));
+        let color = mix(IGNITION, color, smoothstep(0.0, IGNITION_S, self.age));
+        let flash = 1.0 + 3.0 * (-self.age * 16.0).exp();
+        let fade = 1.0 - smoothstep(FADE_FROM, 1.0, u);
+        // 火は一定には燃えない。 終わり際のちらつきはその強いもの。
+        let depth = if self.twinkle { 0.3 + 0.7 * smoothstep(0.5, 0.8, u) } else { 0.3 };
+        let flicker = 1.0 - depth * hash(self.seed, (self.age * FLICKER_HZ) as u32);
+        scale(color, self.head * flash * fade * flicker)
     }
 
-    /// 開いた瞬間に白く光り、 終わり際にすっと消える。
-    fn head_glow(&self) -> f32 {
-        let u = (self.age / self.life).clamp(0.0, 1.0);
-        let flash = 1.0 + 1.6 * (-self.age * 11.0).exp();
-        let fade = 1.0 - smoothstep(0.72, 1.0, u);
-        // 火は一定には燃えない。 終わり際のちらつきはその強いもの。
-        let flicker = hash(self.seed, (self.age * 30.0) as u32);
-        let depth = if self.twinkle { 0.25 + 0.75 * smoothstep(0.45, 0.8, u) } else { 0.25 };
-        self.brightness * flash * fade * (1.0 - depth * flicker)
+    fn emitter(&self, to: &ToWorld) -> Emitter {
+        Emitter {
+            origin: to.point(self.origin),
+            drag: self.drag,
+            velocity: to.vector(self.vel),
+            gravity: to.vector([0.0, self.gravity, 0.0]),
+            age: self.age,
+            burn_s: self.life,
+            shed_s: self.shed_s,
+            head_color: self.head_light(),
+            head_width: self.width_px * to.per_px,
+            seed: self.seed,
+            ..shedding(self.ember, self.gain, to)
+        }
     }
 
     fn burning(&self) -> bool {
@@ -165,39 +195,24 @@ impl Star {
     }
 
     fn alive(&self) -> bool {
-        self.age < self.life + self.embers.map_or(0.0, |e| e.life)
+        self.age < self.life.max(self.shed_s + self.ember.life)
     }
 }
 
-/// 輪郭の無い広い光。 開いた瞬間の閃光、 周りへのにじみ、 照らされた煙。
-struct Glow {
-    center: Vec3,
-    /// 流れていく速さ (px/s)。
-    drift: Vec3,
-    age: f32,
-    life: f32,
-    /// 生まれた時と消える時の半径 (px)。
-    radius: (f32, f32),
-    color: Vec3,
-    peak: f32,
-    /// 一番明るくなる所 (寿命に対する比)。
-    peak_at: f32,
-}
-
-impl Glow {
-    fn brightness(&self) -> f32 {
-        let u = self.age / self.life;
-        let rise = if self.peak_at > 0.0 { smoothstep(0.0, self.peak_at, u) } else { 1.0 };
-        let fall = 1.0 - ((u - self.peak_at) / (1.0 - self.peak_at)).clamp(0.0, 1.0);
-        self.peak * rise * fall * fall
-    }
-
-    fn spark(&self, to_world: impl Fn(Vec3) -> Vec3, world_per_px: f32) -> Spark {
-        // すばやく広がってから落ち着く。
-        let grow = 1.0 - (1.0 - (self.age / self.life).min(1.0)).powi(3);
-        let radius = self.radius.0 + (self.radius.1 - self.radius.0) * grow;
-        let at = to_world(add(self.center, scale(self.drift, self.age)));
-        Spark::dot(at, radius * world_per_px, self.color, self.brightness())
+/// `Emitter` のうち、 火の粉の性格の部分。
+fn shedding(ember: &Ember, gain: f32, to: &ToWorld) -> Emitter {
+    Emitter {
+        ember_color: scale(GOLD, ember.brightness * gain),
+        ember_width: ember.width_px * to.per_px,
+        rate: ember.rate,
+        life: ember.life,
+        inherit: INHERIT,
+        fall: ember.fall * to.per_px,
+        scatter: ember.scatter * to.per_px,
+        turbulence: ember.sway * to.per_px,
+        glitter: ember.glitter,
+        blur_s: BLUR_S,
+        ..Emitter::default()
     }
 }
 
@@ -205,8 +220,7 @@ impl Glow {
 pub struct HanabiState {
     shells: Vec<Shell>,
     stars: Vec<Star>,
-    glows: Vec<Glow>,
-    /// 今まで上げた数。 種類と色を順に回すのに使う。
+    /// 今まで上げた数。 種類と配色を順に回すのに使う。
     fired: usize,
     rng: Rng,
 }
@@ -246,10 +260,6 @@ impl HanabiState {
             }
             star.alive()
         });
-        self.glows.retain_mut(|glow| {
-            glow.age += dt;
-            glow.age < glow.life
-        });
         for parent in &blooms {
             self.bloom_again(parent);
         }
@@ -266,52 +276,19 @@ impl HanabiState {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.shells.is_empty() && self.stars.is_empty() && self.glows.is_empty()
+        self.shells.is_empty() && self.stars.is_empty()
     }
 
     pub fn clear(&mut self) {
         self.shells.clear();
         self.stars.clear();
-        self.glows.clear();
     }
 
-    /// 今の姿を `out` に積む。 `to_world` は論理 px → world 座標、
-    /// `world_per_px` は太さの換算。
-    pub fn collect_sparks(&self, to_world: impl Fn(Vec3) -> Vec3, world_per_px: f32, out: &mut Vec<Spark>) {
-        let ember_spark = |ember: &Ember, lit: Lit, gain: f32| {
-            Spark::dot(to_world(lit.pos), ember.width_px * world_per_px, lit.color, lit.brightness * gain)
-        };
-        out.extend(self.glows.iter().map(|g| g.spark(&to_world, world_per_px)));
-
-        let expected: f32 = self.stars.iter().filter_map(|s| s.embers).map(Ember::expected).sum();
-        let density = (MAX_EMBERS / expected.max(1.0)).min(1.0);
-        for s in &self.stars {
-            let Some(ember) = s.embers else { continue };
-            let src = Source { seed: s.seed, age: s.age, burn_s: s.life * EMBERS_UNTIL, color: mix(s.colors[0], GOLD, 0.7) };
-            ember.for_each(&src, density, |t| s.pos(t), |lit| out.push(ember_spark(ember, lit, s.brightness)));
-        }
-        for s in &self.shells {
-            let gain = opacity(&s.params);
-            let src = Source { seed: s.serial as u32, age: s.age, burn_s: s.rise_s, color: GOLD };
-            ROCKET_EMBERS.for_each(&src, 1.0, |t| s.pos(t), |lit| out.push(ember_spark(&ROCKET_EMBERS, lit, gain)));
-            if !s.opened {
-                let at = |back: f32| to_world(s.pos(s.age - back));
-                let points = [at(0.0), at(ROCKET_BLUR_S * 0.5), at(ROCKET_BLUR_S)];
-                out.push(Spark::streak(points, ROCKET_WIDTH_PX * world_per_px, WHITE, GOLD, gain));
-            }
-        }
-        // 頭は一番上に重ねる。
-        out.extend(self.stars.iter().filter(|s| s.burning()).map(|s| {
-            let at = |back: f32| to_world(s.pos(s.age - back));
-            let color = s.color();
-            Spark::streak(
-                [at(0.0), at(s.blur_s * 0.5), at(s.blur_s)],
-                s.width_px * world_per_px,
-                color,
-                color,
-                s.head_glow(),
-            )
-        }));
+    /// 今燃えている物を `out` に積む。
+    pub fn collect(&self, to: &ToWorld, out: &mut Vec<Emitter>) {
+        // その場で開いた玉は昇っていないので、 尾も無い。
+        out.extend(self.shells.iter().filter(|s| s.rise_px > 0.0).map(|s| s.emitter(to)));
+        out.extend(self.stars.iter().map(|s| s.emitter(to)));
     }
 
     /// 頂点で開く。 フレームの端数 (もう開いてから過ぎた時間) も進めておく。
@@ -319,117 +296,77 @@ impl HanabiState {
         shell.opened = true;
         let late = shell.age - shell.rise_s;
         let (p, style) = (&shell.params, shell.style);
-        let center = shell.pos(shell.rise_s);
         let gain = opacity(p);
-        let mut count = (p.count.max(1) as usize * STARS_PER_COUNT).min(MAX_STARS_PER_SHELL);
-        if style.blooms_again {
-            count = ((count as f32 * BLOOM_PARENT_SHARE) as usize).max(1);
-        }
-        // 1 発の中は外と芯の 2 色。 星ごとに変えると濁って花火に見えない。
-        let hue = self.rng.unit();
-        let pick = |i: usize, t: f32| vivid(linear(pick_color(p.palette, i, t, 0)));
-        let (outer, inner) = if style.gold {
-            (GOLD, GOLD)
-        } else {
-            (pick(shell.serial, hue), pick(shell.serial + 2, hue + 0.45))
-        };
-        let life = p.lifetime * style.life;
-        // 開ききった輪の半径。
-        let reach = p.speed * style.speed / style.drag;
-        self.light_up(center, reach, life, outer, gain, late);
+        let count = ((p.count.max(1) as f32 * STARS_PER_COUNT * style.stars) as usize).clamp(1, MAX_STARS_PER_SHELL);
+        let [early, late_color, inner] = if style.gold { [GOLD; 3] } else { self.colors(p.palette, shell.serial) };
 
         let core = if style.has_core { (count as f32 * CORE_SHARE) as usize } else { 0 };
-        for (n, speed, colors) in [(count - core, 1.0, [outer, inner]), (core, CORE_SPEED, [inner, outer])] {
+        for (n, speed, colors) in [(count - core, 1.0, [early, late_color]), (core, CORE_SPEED, [inner; 2])] {
             let turn = self.rng.unit() * std::f32::consts::TAU;
             for i in 0..n {
                 let dir = self.jittered(cone_direction(i, n, p.spread, turn));
                 let v = p.speed * style.speed * speed * self.rng.range(SPEED_JITTER.0, SPEED_JITTER.1);
-                // z は手前が正。 奥の星ほど暗い。
-                let near = FAR_BRIGHTNESS + (1.0 - FAR_BRIGHTNESS) * (dir[2] + 1.0) * 0.5;
+                let life = p.lifetime * style.life * self.rng.range(LIFE_JITTER.0, LIFE_JITTER.1);
                 self.stars.push(Star {
-                    origin: center,
+                    origin: shell.apex(),
                     vel: scale(dir, v),
                     drag: style.drag,
                     gravity: p.gravity * style.gravity,
                     age: late,
-                    life: life * self.rng.range(LIFE_JITTER.0, LIFE_JITTER.1),
-                    blur_s: style.blur_s,
+                    life,
                     width_px: style.width_px,
-                    colors: if style.changes_color { colors } else { [colors[0]; 2] },
-                    brightness: gain * style.head * near,
-                    embers: style.embers.as_ref(),
+                    colors,
+                    head: gain * style.head * self.rng.range(HEAD_JITTER.0, HEAD_JITTER.1),
+                    gain,
+                    ember: &style.ember,
+                    shed_s: life * style.shed_until,
                     twinkle: style.twinkle,
                     blooms_again: style.blooms_again,
                     seed: self.rng.next(),
                 });
             }
         }
-        self.enforce_caps();
+        self.enforce_cap();
     }
 
-    /// 閃光と、 周りへのにじみと、 照らされた煙。
-    fn light_up(&mut self, center: Vec3, reach: f32, life: f32, color: Vec3, gain: f32, late: f32) {
-        let glow = Glow {
-            center,
-            drift: [0.0; 3],
-            age: late,
-            life: 0.22,
-            radius: (reach * 0.4, reach * 1.0),
-            color: mix(WHITE, color, 0.35),
-            peak: 0.7 * gain,
-            peak_at: 0.0,
-        };
-        let halo = Glow { life, radius: (reach * 1.2, reach * 2.6), color, peak: 0.055 * gain, peak_at: 0.08, ..glow };
-        self.glows.extend([glow, halo]);
-        for _ in 0..SMOKE_PUFFS {
-            let at = [self.rng.unit() - 0.5, self.rng.unit() - 0.5, self.rng.unit() - 0.5];
-            self.glows.push(Glow {
-                center: add(center, scale(at, 2.0 * reach * SMOKE_SPREAD)),
-                drift: [self.rng.range(6.0, 16.0), self.rng.range(-4.0, 6.0), 0.0],
-                age: late,
-                life: life * self.rng.range(1.3, 1.8),
-                radius: (reach * 0.5, reach * self.rng.range(1.1, 1.6)),
-                color: mix(WHITE, color, 0.5),
-                peak: 0.010 * gain,
-                peak_at: 0.3,
-            });
+    /// 1 発の配色 (外側の前半、 外側の後半、 芯)。 星ごとに変えると濁るので、
+    /// 1 発の中は 2〜3 色に絞る。
+    fn colors(&mut self, palette: FxPalette, serial: usize) -> [Vec3; 3] {
+        if palette == FxPalette::Default {
+            return COMBOS[self.rng.next() as usize % COMBOS.len()];
         }
+        let hue = self.rng.unit();
+        [0, 1, 2].map(|i| vivid(linear(pick_color(palette, serial + i, hue + 0.4 * i as f32, 0))))
     }
 
     /// 燃え尽きた星の所で小さく開き直す。
     fn bloom_again(&mut self, parent: &Star) {
-        let center = parent.pos(parent.life);
-        let speed = length(parent.vel) * BLOOM_SPEED;
+        let origin = parent.pos(parent.life);
+        let speed = length(parent.vel) * FLORET.speed;
         let turn = self.rng.unit() * std::f32::consts::TAU;
-        let color = BLOOM_COLORS[self.rng.next() as usize % BLOOM_COLORS.len()];
-        self.glows.push(Glow {
-            center,
-            drift: [0.0; 3],
-            age: parent.age - parent.life,
-            life: BLOOM_FLASH_S,
-            radius: (BLOOM_FLASH_PX * 0.5, BLOOM_FLASH_PX),
-            color: mix(WHITE, color, 0.4),
-            peak: 0.8 * parent.brightness / parent_head(),
-            peak_at: 0.0,
-        });
-        for i in 0..BLOOM_STARS {
-            let dir = self.jittered(cone_direction(i, BLOOM_STARS, 360.0, turn));
+        let color = FLORETS[self.rng.next() as usize % FLORETS.len()];
+        for i in 0..FLORET.stars {
+            let dir = self.jittered(cone_direction(i, FLORET.stars, 360.0, turn));
+            let life = parent.life * FLORET.life * self.rng.range(LIFE_JITTER.0, LIFE_JITTER.1);
             self.stars.push(Star {
-                origin: center,
+                origin,
                 vel: scale(dir, speed * self.rng.range(SPEED_JITTER.0, SPEED_JITTER.1)),
+                drag: FLORET.drag,
+                gravity: parent.gravity,
                 age: parent.age - parent.life,
-                life: parent.life * BLOOM_LIFE * self.rng.range(LIFE_JITTER.0, LIFE_JITTER.1),
-                width_px: BLOOM_WIDTH_PX,
+                life,
+                width_px: FLORET.width_px,
                 colors: [color; 2],
-                brightness: parent.brightness * BLOOM_HEAD / parent_head(),
-                embers: None,
+                head: parent.gain * FLORET.head * self.rng.range(HEAD_JITTER.0, HEAD_JITTER.1),
+                gain: parent.gain,
+                ember: &FLORET.ember,
+                shed_s: life * FLORET.shed_until,
                 twinkle: true,
                 blooms_again: false,
                 seed: self.rng.next(),
-                ..parent.clone()
             });
         }
-        self.enforce_caps();
+        self.enforce_cap();
     }
 
     /// 向きを少しだけずらす。
@@ -439,21 +376,10 @@ impl HanabiState {
         scale(v, 1.0 / length(v))
     }
 
-    fn enforce_caps(&mut self) {
+    fn enforce_cap(&mut self) {
         let over = self.stars.len().saturating_sub(MAX_STARS);
         self.stars.drain(..over);
-        let over = self.glows.len().saturating_sub(MAX_GLOWS);
-        self.glows.drain(..over);
     }
-}
-
-/// 千輪の小さな花の色。 linear。
-const BLOOM_COLORS: [Vec3; 5] =
-    [[1.0, 0.10, 0.06], [0.12, 1.0, 0.18], [0.10, 0.28, 1.0], [1.0, 0.55, 0.08], [0.85, 0.12, 1.0]];
-
-/// 開き直す親の頭の明るさ (子の明るさを親の倍率から戻すのに使う)。
-fn parent_head() -> f32 {
-    STYLES.iter().find(|s| s.blooms_again).map_or(1.0, |s| s.head)
 }
 
 fn opacity(params: &FxParams) -> f32 {
@@ -468,6 +394,14 @@ fn cone_direction(i: usize, n: usize, spread: f32, turn: f32) -> Vec3 {
     let side = (1.0 - up * up).max(0.0).sqrt();
     let around = i as f32 * GOLDEN_ANGLE + turn;
     [side * around.cos(), -up, side * around.sin()]
+}
+
+/// 2 つの数から決まる 0..1 の乱数 (同じ組なら毎回同じ)。
+fn hash(a: u32, b: u32) -> f32 {
+    let mut h = a.wrapping_mul(0x9E37_79B1) ^ b.wrapping_mul(0x85EB_CA77);
+    h = (h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D);
+    h = (h ^ (h >> 12)).wrapping_mul(0x297A_2D39);
+    ((h ^ (h >> 15)) >> 8) as f32 / (1 << 24) as f32
 }
 
 /// 画面用の色 (sRGB) を、 光の足し算ができる linear に直す。
@@ -533,12 +467,9 @@ mod tests {
         s.launch(FROM.0, FROM.1, &params());
         assert_eq!((s.shells.len(), s.stars.len()), (1, 0), "まだ開かない");
         s.tick(RISE_S * 0.5);
-        let y = s.shells[0].pos(s.shells[0].age)[1];
-        assert!(y < FROM.1 && y > FROM.1 - RISE_PX, "途中まで昇った {y}");
         s.tick(RISE_S * 0.5 + DT);
         assert!(s.shells[0].opened, "こぼした火の粉が消えるまでは残る");
-        assert_eq!(s.stars.len(), 12 * STARS_PER_COUNT);
-        assert!(!s.glows.is_empty(), "閃光とにじみ");
+        assert_eq!(s.stars.len(), (12.0 * STARS_PER_COUNT * STYLES[0].stars) as usize);
         assert_eq!(s.stars[0].origin, [FROM.0, FROM.1 - RISE_PX, 0.0], "頂点で開く");
     }
 
@@ -584,9 +515,9 @@ mod tests {
         for _ in 0..360 {
             let before = unopened(&s);
             s.tick(DT);
-            children += (before - unopened(&s)) * BLOOM_STARS;
+            children += (before - unopened(&s)) * FLORET.stars;
         }
-        assert_eq!(children, parents * BLOOM_STARS);
+        assert_eq!(children, parents * FLORET.stars);
         assert!(s.is_empty(), "子はもう開かない");
     }
 
@@ -608,7 +539,6 @@ mod tests {
             // 上端なので昇らずすぐ開く。
             s.launch(0.0, 0.0, &FxParams { count: 50, ..params() });
         }
-        assert!(s.glows.len() <= MAX_GLOWS);
         assert_eq!(s.stars.len(), MAX_STARS);
         assert_eq!(s.stars.last().map(|x| x.age), Some(0.0), "新しい方が残る");
     }
@@ -622,11 +552,12 @@ mod tests {
             gravity: 200.0,
             age: 0.0,
             life: 2.0,
-            blur_s: 0.0,
             width_px: 1.0,
-            colors: [WHITE; 2],
-            brightness: 1.0,
-            embers: None,
+            colors: [GOLD; 2],
+            head: 1.0,
+            gain: 1.0,
+            ember: &ROCKET_EMBER,
+            shed_s: 1.0,
             twinkle: false,
             seed: 0,
             blooms_again: false,
@@ -658,38 +589,53 @@ mod tests {
     }
 
     #[test]
-    fn 描く粒は有限の値で_数に上限がある() {
+    fn 昇る光は頂点で止まり_そこで開く() {
+        let mut s = HanabiState::default();
+        s.launch(FROM.0, FROM.1, &params());
+        let to = ToWorld { center: (0.0, 0.0), per_px: 1.0 };
+        let e = s.shells[0].emitter(&to);
+        // 抵抗なしの等加速度: 着いた高さが頂点、 速さが 0。 world は y が上向き。
+        let t = e.burn_s;
+        let y = e.origin[1] + e.velocity[1] * t + 0.5 * e.gravity[1] * t * t;
+        assert!((y - -s.shells[0].apex()[1]).abs() < 0.1, "{y}");
+        assert!((e.velocity[1] + e.gravity[1] * t).abs() < 0.1, "頂点で止まる");
+    }
+
+    #[test]
+    fn 渡す値は連打しても有限() {
         let mut s = HanabiState::default();
         for i in 0..60 {
             s.launch(FROM.0, if i % 2 == 0 { FROM.1 } else { 0.0 }, &FxParams { count: 50, ..params() });
         }
+        let to = ToWorld { center: (640.0, 400.0), per_px: 1.0 / 30.0 };
         let mut out = Vec::new();
-        for frame in 0..90 {
+        for _ in 0..90 {
             s.tick(DT);
-            if frame % 15 != 0 {
-                continue;
-            }
             out.clear();
-            s.collect_sparks(|p| p, 1.0, &mut out);
-            // 上限は目安 (粒の数は乱数で決まる) なので余裕を見る。
-            let rockets = s.shells.len() * (ROCKET_EMBERS.rate * ROCKET_EMBERS.life) as usize;
-            let limit = MAX_EMBERS as usize * 5 / 4 + MAX_STARS + MAX_GLOWS + rockets;
-            assert!(out.len() <= limit, "{} > {limit}", out.len());
-            assert!(out.iter().all(|x| x.head.iter().chain(&x.color).chain([&x.width]).all(|v| v.is_finite() && v.abs() < 1e5)));
-            assert!(out.iter().all(|x| x.color[3] >= 0.0), "明るさは負にならない");
+            s.collect(&to, &mut out);
+            for e in &out {
+                let v = e.origin.iter().chain(&e.velocity).chain(&e.gravity).chain(&e.head_color);
+                assert!(v.chain([&e.age, &e.burn_s, &e.shed_s]).all(|v| v.is_finite()), "{e:?}");
+                assert!(e.head_color.iter().all(|c| *c >= 0.0), "光は負にならない");
+            }
         }
     }
 
     #[test]
-    fn 星は途中で色が変わる() {
+    fn 星は白く着火してから色が出て_途中で変わる() {
         let mut s = next_style(0);
         s.launch(FROM.0, 0.0, &params());
-        let mut star = s.stars[0].clone();
-        assert!(STYLES[0].changes_color && star.colors[0] != star.colors[1]);
-        star.age = star.life * COLOR_CHANGE.0;
-        assert_eq!(star.color(), star.colors[0]);
-        star.age = star.life * COLOR_CHANGE.1;
-        assert_eq!(star.color(), star.colors[1]);
+        let mut star = Star { head: 1.0, life: 1.0, colors: [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], ..s.stars[0].clone() };
+        // 明るさは揺れるので、 一番強い成分を 1 に揃えて色だけを見る。
+        let mut tint = |age: f32| {
+            star.age = age;
+            let c = star.head_light();
+            scale(c, 1.0 / c.iter().copied().fold(1e-6, f32::max))
+        };
+        assert!(tint(0.0)[1] > 0.8, "着火は白");
+        let near = |a: Vec3, b: Vec3| length(add(a, scale(b, -1.0))) < 1e-4;
+        assert!(near(tint(0.3), [1.0, 0.0, 0.0]), "前半の色");
+        assert!(near(tint(0.65), [0.0, 0.0, 1.0]), "後半の色");
     }
 
     #[test]
@@ -698,5 +644,13 @@ mod tests {
         assert!((r - g).abs() < 1e-5 && (g - b).abs() < 1e-5);
         let c = vivid([0.9, 0.5, 0.5]);
         assert!(c[0] > 0.99 && c[1] < 0.5, "赤が濃くなる {c:?}");
+    }
+
+    #[test]
+    fn 乱数は_0_以上_1_未満で偏らない() {
+        let v: Vec<f32> = (0..4000).map(|i| hash(i, i / 7)).collect();
+        assert!(v.iter().all(|x| (0.0..1.0).contains(x)));
+        let mean = v.iter().sum::<f32>() / v.len() as f32;
+        assert!((mean - 0.5).abs() < 0.03, "{mean}");
     }
 }

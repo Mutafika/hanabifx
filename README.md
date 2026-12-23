@@ -77,7 +77,8 @@ material = "bubble"          # hanabi / boom / murakumo のマテリアル名
 ```
 
 `material = "hanabi"` は打ち上がって開く花火 (菊 → 牡丹 → 錦冠 → 千輪の順に回る)。
-星が火の粉をこぼしながら開き、 途中で色が変わって、 照らされた煙が残る。
+星が細かい火の粉をこぼしながら開き、 途中で色が変わる。 光は明るさの上限なしで足し合わせて
+から写真のように現像するので、 重なった所は白く飛び、 強い光は周りににじむ。
 `speed` が開く速さ、 `count` が星の数、 `lifetime` が燃える時間、 `gravity` が垂れ方。
 昔の `material_index = <番号>` もそのまま読める (次に保存した時に名前へ書き換わる)。
 
@@ -99,9 +100,8 @@ v0 段階。 単一ディスプレイのみ。 2D 粒子 / 3D マテリアル / 
 選べる。 multi-display / live config reload は v0.1+ で予定。
 
 2D 粒子は 1 個 = sabitori の Element 1 個なので、 同時表示は 512 個が上限
-(`fx_particle::PARTICLE_CAP`)。 花火は murakumo の `SparkPass` が全部を 1 回の描画命令で
-加算合成するので、 星は 4096 個 (`hanabi::MAX_STARS`)、 火の粉は 16000 粒 (`hanabi::MAX_EMBERS`、 超えそうなら
-間引く) まで出せる。
+(`fx_particle::PARTICLE_CAP`)。 花火の星は 4096 個 (`hanabi::MAX_STARS`) まで。
+火の粉は murakumo の `EmberPass` が GPU で作り、 合わせて 12 万粒を超えそうなら間引く。
 
 ## License
 

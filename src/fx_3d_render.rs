@@ -4,7 +4,9 @@
 //!
 //! - [`MaterialScene`]: a seimei renderer (icosphere mesh + lights)
 //!   plus a murakumo `MaterialPass` for the ray-marched spheres
-//! - murakumo's `SparkPass` for the fireworks (`hanabi.rs`)
+//! - [`FireworkScene`]: murakumo's `EmberPass` + `GlowPass` for the
+//!   fireworks (`hanabi.rs`), accumulated as unclamped light and
+//!   developed onto the overlay
 //!
 //! Each is built lazily on the first frame that needs it, so a 2D-only
 //! setup never touches the GPU here and a fireworks-only setup never
@@ -12,9 +14,10 @@
 
 use std::sync::Arc;
 
-use murakumo::{Spark, SparkPass};
+use murakumo::{EmberPass, Emitter, GlowPass};
 
 use crate::fx_3d::Fx3DState;
+use crate::hanabi::ToWorld;
 
 /// Screen scale of the 3D scene: one world unit = this many logical px
 /// on the z=0 plane. The murakumo shaders ray-march a unit sphere, so a
@@ -41,9 +44,9 @@ const INSTANCE_MODE_PER_BURST_TIME: f32 = -1.0;
 /// 球のマテリアルが下のデスクトップを隠す量。 小さいと Bubble や Glass が白い
 /// ウィンドウの上で見えなくなる。 球どうしは火花ほど重ならないので上限まで使う。
 const MATERIAL_COVERAGE: f32 = 1.0;
-/// 火花が下のデスクトップを隠す量。 小さいと白いウィンドウの上で色が飛び、
-/// 1 に近いほど火花どうしの重なりが光らなくなる。
-const SPARK_COVERAGE: f32 = 0.8;
+/// 花火の光のにじみの強さと、 現像の明るさ。
+const FIREWORK_BLOOM: f32 = 0.22;
+const FIREWORK_EXPOSURE: f32 = 1.0;
 
 /// Explosion (18) tuning for the composite Boom. Param slots:
 /// 0 = Force, 1 = Heat, 2 = Speed, 3 = Smoke.
@@ -84,10 +87,8 @@ pub struct SceneSlot {
     gpu: Option<GpuHandles>,
     /// 球のマテリアル。 初めて球を描く時に作る。
     materials: Option<MaterialScene>,
-    /// 花火の火花。 初めて花火を描く時に作る。
-    sparks: Option<SparkPass>,
-    /// 毎フレーム詰め直す火花の列 (確保し直さないよう使い回す)。
-    spark_buf: Vec<Spark>,
+    /// 花火。 初めて花火を描く時に作る。
+    fireworks: Option<FireworkScene>,
 }
 
 impl SceneSlot {
@@ -105,6 +106,9 @@ impl SceneSlot {
     }
 
     pub fn render(&mut self, ctx: &mut sabitori::SceneRenderContext, state: &Fx3DState) {
+        if state.hanabi.is_empty() && let Some(f) = self.fireworks.as_mut() {
+            f.glow.release();
+        }
         if state.is_empty() {
             return;
         }
@@ -112,10 +116,15 @@ impl SceneSlot {
         if !state.bursts.is_empty() && self.materials.is_none() {
             self.materials = self.gpu.as_ref().and_then(MaterialScene::new);
         }
-        self.spark_buf.clear();
-        state.hanabi.collect_sparks(|p| view.to_world(p).to_array(), 1.0 / WORLD_PX_PER_UNIT, &mut self.spark_buf);
-
         let (device, queue) = (ctx.device, ctx.queue);
+        // 花火の光は別の面に貯めておき、 最後に重ねる。
+        let fireworks = (!state.hanabi.is_empty()).then(|| {
+            let f = self
+                .fireworks
+                .get_or_insert_with(|| FireworkScene::new(device, ctx.surface_format, ctx.depth_format));
+            f.gather(ctx, &view, state);
+            &*f
+        });
         let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("hanabifx-3d"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -143,15 +152,8 @@ impl SceneSlot {
         if let Some(m) = self.materials.as_mut().filter(|_| !state.bursts.is_empty()) {
             m.render(device, queue, &mut pass, &view, state);
         }
-        // 火花は最後。 深度を書かないので球の後ろには隠れ、 手前では重なって光る。
-        if !self.spark_buf.is_empty() {
-            let sparks = self.sparks.get_or_insert_with(|| {
-                let mut sparks = SparkPass::new(device, ctx.surface_format, Some(ctx.depth_format));
-                sparks.set_coverage(SPARK_COVERAGE);
-                sparks
-            });
-            sparks.update_camera(queue, view.view_proj().to_cols_array_2d(), view.eye.to_array());
-            sparks.render(device, queue, &mut pass, &self.spark_buf);
+        if let Some(f) = fireworks {
+            f.glow.composite(queue, &mut pass);
         }
     }
 
@@ -181,9 +183,39 @@ impl View {
         self.proj * self.view
     }
 
-    /// `[x, y, z]` は論理 px (左上原点、 y 下向き、 z は手前が正)。
-    fn to_world(&self, [x, y, z]: [f32; 3]) -> glam::Vec3 {
-        glam::vec3(x - self.logical.0 / 2.0, self.logical.1 / 2.0 - y, z) / WORLD_PX_PER_UNIT
+    /// 論理 px (左上原点、 y 下向き、 z は手前が正) からの換算。
+    fn to_world(&self) -> ToWorld {
+        ToWorld { center: (self.logical.0 / 2.0, self.logical.1 / 2.0), per_px: 1.0 / WORLD_PX_PER_UNIT }
+    }
+}
+
+/// 花火一式。
+struct FireworkScene {
+    embers: EmberPass,
+    glow: GlowPass,
+    /// 毎フレーム詰め直す列 (確保し直さないよう使い回す)。
+    emitters: Vec<Emitter>,
+}
+
+impl FireworkScene {
+    fn new(device: &wgpu::Device, color: wgpu::TextureFormat, depth: wgpu::TextureFormat) -> Self {
+        let mut glow = GlowPass::new(device, color, Some(depth));
+        glow.set_bloom(FIREWORK_BLOOM);
+        glow.set_exposure(FIREWORK_EXPOSURE);
+        Self { embers: EmberPass::new(device), glow, emitters: Vec::new() }
+    }
+
+    /// 光を貯めて、 にじませる所まで。 画面には [`GlowPass::composite`] が重ねる。
+    fn gather(&mut self, ctx: &mut sabitori::SceneRenderContext, view: &View, state: &Fx3DState) {
+        self.emitters.clear();
+        state.hanabi.collect(&view.to_world(), &mut self.emitters);
+        let size = (ctx.width, ctx.height);
+        let proj_scale_y = view.proj.y_axis.y;
+        self.embers.update_camera(ctx.queue, view.view_proj().to_cols_array_2d(), proj_scale_y, size);
+        let mut pass = self.glow.begin(ctx.device, ctx.encoder, size);
+        self.embers.render(ctx.device, ctx.queue, &mut pass, &self.emitters);
+        drop(pass);
+        self.glow.blur(ctx.encoder);
     }
 }
 
@@ -264,11 +296,12 @@ impl MaterialScene {
 
         self.mat_pass.upload_params(queue);
 
+        let to_world = view.to_world();
         let draws: Vec<murakumo::MaterialDraw> = state
             .bursts
             .iter()
             .map(|b| {
-                let world = view.to_world([b.pos.0, b.pos.1, b.z * WORLD_PX_PER_UNIT]);
+                let world = glam::Vec3::from(to_world.point([b.pos.0, b.pos.1, b.z * WORLD_PX_PER_UNIT]));
                 // Spinning about a random axis is what sells "3D ball,
                 // not a sticker" as the procedural pattern sweeps across.
                 let rot = glam::Quat::from_axis_angle(glam::Vec3::from(b.rot_axis), b.angle());

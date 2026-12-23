@@ -1,6 +1,21 @@
-//! 花火の種類ごとの性格。
+//! 花火の種類ごとの性格と配色。 長さは論理 px、 色は linear。
 
-use super::embers::Ember;
+type Vec3 = [f32; 3];
+
+/// 火の粉の性格。
+pub struct Ember {
+    /// 1 秒にこぼす数と、 一番長く残る粒の寿命 (秒)。
+    pub rate: f32,
+    pub life: f32,
+    pub width_px: f32,
+    pub brightness: f32,
+    /// 散る勢い / 落ちる速さ (px/s) と、 風で揺れる幅 (px)。
+    pub scatter: f32,
+    pub fall: f32,
+    pub sway: f32,
+    /// またたきの強さ (0..1)。
+    pub glitter: f32,
+}
 
 /// 倍率は `FxParams` の値に掛ける。
 pub struct Style {
@@ -9,52 +24,101 @@ pub struct Style {
     pub life: f32,
     /// 空気抵抗 (1/s)。 大きいほど勢いよく開いてぴたりと止まる。
     pub drag: f32,
-    /// 星の頭の太さと、 動きのぶれとして引く長さ (秒)。
+    /// 星の数の倍率。
+    pub stars: f32,
+    /// 星の頭の太さと明るさ。
     pub width_px: f32,
-    pub blur_s: f32,
-    /// 星の頭の明るさ。
     pub head: f32,
-    pub embers: Option<Ember>,
-    /// 尾と頭が金色。
+    pub ember: Ember,
+    /// 火の粉をこぼすのをやめる所 (寿命に対する比)。 その後は頭の色だけが残る。
+    pub shed_until: f32,
+    /// 色を持たず、 金色のまま燃える。
     pub gold: bool,
     /// 内側にもう 1 重の輪。
     pub has_core: bool,
-    /// 燃える途中で芯の色に変わる。
-    pub changes_color: bool,
     /// 燃え際にちらつく。
     pub twinkle: bool,
     /// 燃え尽きた所でもう一度開く。
     pub blooms_again: bool,
 }
 
+/// 木炭と鉄粉の金色。 尾と錦冠はどの配色でもこの色で燃える。
+pub const GOLD: Vec3 = [1.0, 0.56, 0.20];
+/// 開いた直後の、 まだ色の出ていない炎。
+pub const IGNITION: Vec3 = [1.0, 0.86, 0.62];
+
+/// 炎色反応の色。
+const RED: Vec3 = [1.0, 0.09, 0.05];
+const GREEN: Vec3 = [0.22, 1.0, 0.20];
+const BLUE: Vec3 = [0.14, 0.26, 1.0];
+const PURPLE: Vec3 = [0.70, 0.18, 1.0];
+const LEMON: Vec3 = [1.0, 0.72, 0.12];
+const SILVER: Vec3 = [1.0, 0.90, 0.78];
+const AMBER: Vec3 = [1.0, 0.36, 0.07];
+
+/// 既定のパレットの配色 (外側の前半、 外側の後半、 芯)。 実際の玉のように、 1 発を
+/// 2〜3 色に絞る。
+pub static COMBOS: [[Vec3; 3]; 6] = [
+    [AMBER, RED, SILVER],
+    [SILVER, BLUE, LEMON],
+    [LEMON, GREEN, SILVER],
+    [SILVER, PURPLE, LEMON],
+    [RED, SILVER, GREEN],
+    [AMBER, LEMON, BLUE],
+];
+/// 千輪の小花の色。
+pub static FLORETS: [Vec3; 5] = [RED, GREEN, LEMON, BLUE, PURPLE];
+
 /// 打ち上げの玉がこぼす火の粉。
-pub static ROCKET_EMBERS: Ember =
-    Ember { rate: 260.0, life: 0.5, width_px: 3.2, brightness: 0.9, drift: 20.0, fall: 40.0, glitter: 0.6 };
+pub static ROCKET_EMBER: Ember =
+    Ember { rate: 420.0, life: 0.55, width_px: 1.3, brightness: 1.1, scatter: 26.0, fall: 34.0, sway: 5.0, glitter: 0.5 };
 
 /// 上げる順。 1 発ごとに次の種類へ進む。
 pub static STYLES: [Style; 4] = [
-    // 菊: 火の粉の尾を引いて丸く開き、 先の色が変わる。
+    // 菊: 細かい火の粉の尾を引いて丸く開き、 先の色が変わる。
     Style {
-        speed: 1.35, gravity: 0.7, life: 0.95, drag: 2.9, width_px: 9.0, blur_s: 0.045, head: 1.5,
-        embers: Some(Ember { rate: 120.0, life: 0.6, width_px: 3.0, brightness: 0.75, drift: 9.0, fall: 34.0, glitter: 0.6 }),
-        gold: false, has_core: true, changes_color: true, twinkle: false, blooms_again: false,
+        speed: 1.55, gravity: 0.75, life: 1.05, drag: 3.3, stars: 1.0, width_px: 2.7, head: 7.0,
+        ember: Ember { rate: 460.0, life: 1.0, width_px: 1.0, brightness: 1.15, scatter: 13.0, fall: 30.0, sway: 9.0, glitter: 0.45 },
+        shed_until: 0.6,
+        gold: false, has_core: true, twinkle: false, blooms_again: false,
     },
-    // 牡丹: 尾を引かない光の玉。 途中で色が変わる。
+    // 牡丹: 尾を引かない光の玉。
     Style {
-        speed: 1.4, gravity: 0.7, life: 0.95, drag: 3.0, width_px: 13.0, blur_s: 0.04, head: 1.9,
-        embers: None,
-        gold: false, has_core: true, changes_color: true, twinkle: true, blooms_again: false,
+        speed: 1.6, gravity: 0.75, life: 1.05, drag: 3.4, stars: 1.35, width_px: 3.2, head: 9.0,
+        ember: Ember { rate: 160.0, life: 0.35, width_px: 1.0, brightness: 0.7, scatter: 9.0, fall: 22.0, sway: 4.0, glitter: 0.3 },
+        shed_until: 0.7,
+        gold: false, has_core: true, twinkle: true, blooms_again: false,
     },
-    // 錦冠 (柳): きらめく金の火の粉が、 長く垂れながら残る。
+    // 錦冠: きらめく金の火の粉が、 長く垂れながら残る。
     Style {
-        speed: 1.25, gravity: 1.5, life: 1.35, drag: 2.7, width_px: 6.0, blur_s: 0.03, head: 1.0,
-        embers: Some(Ember { rate: 95.0, life: 1.2, width_px: 3.0, brightness: 0.95, drift: 9.0, fall: 46.0, glitter: 0.95 }),
-        gold: true, has_core: false, changes_color: false, twinkle: true, blooms_again: false,
+        speed: 1.45, gravity: 1.35, life: 1.65, drag: 3.0, stars: 0.95, width_px: 2.0, head: 5.0,
+        ember: Ember { rate: 420.0, life: 1.6, width_px: 1.0, brightness: 1.25, scatter: 12.0, fall: 40.0, sway: 13.0, glitter: 0.85 },
+        shed_until: 0.95,
+        gold: true, has_core: false, twinkle: true, blooms_again: false,
     },
     // 千輪: 散った先で、 色違いの小さな花が次々に開く。
     Style {
-        speed: 1.3, gravity: 0.5, life: 0.5, drag: 2.8, width_px: 5.0, blur_s: 0.05, head: 0.5,
-        embers: Some(Ember { rate: 70.0, life: 0.3, width_px: 2.8, brightness: 0.5, drift: 8.0, fall: 20.0, glitter: 0.5 }),
-        gold: true, has_core: false, changes_color: false, twinkle: false, blooms_again: true,
+        speed: 1.5, gravity: 0.5, life: 0.55, drag: 3.1, stars: 0.2, width_px: 1.6, head: 2.2,
+        ember: Ember { rate: 260.0, life: 0.4, width_px: 1.0, brightness: 0.8, scatter: 8.0, fall: 20.0, sway: 4.0, glitter: 0.4 },
+        shed_until: 0.95,
+        gold: true, has_core: false, twinkle: false, blooms_again: true,
     },
 ];
+
+/// 千輪の小花。 星の数・速さ・寿命は親に対する比。
+pub struct Floret {
+    pub stars: usize,
+    pub speed: f32,
+    pub life: f32,
+    pub drag: f32,
+    pub width_px: f32,
+    pub head: f32,
+    pub ember: Ember,
+    pub shed_until: f32,
+}
+
+pub static FLORET: Floret = Floret {
+    stars: 26, speed: 0.36, life: 1.15, drag: 4.2, width_px: 2.0, head: 7.0,
+    ember: Ember { rate: 90.0, life: 0.3, width_px: 1.1, brightness: 0.6, scatter: 7.0, fall: 20.0, sway: 4.0, glitter: 0.4 },
+    shed_until: 0.7,
+};
