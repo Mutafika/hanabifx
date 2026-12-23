@@ -7,6 +7,8 @@
 //! - [`FireworkScene`]: murakumo's `EmberPass` + `GlowPass` for the
 //!   fireworks (`hanabi.rs`), accumulated as unclamped light and
 //!   developed onto the overlay
+//! - [`BubbleScene`]: murakumo's `SoapPass` for the soap bubbles
+//!   (`bubble.rs`)
 //!
 //! Each is built lazily on the first frame that needs it, so a 2D-only
 //! setup never touches the GPU here and a fireworks-only setup never
@@ -14,7 +16,7 @@
 
 use std::sync::Arc;
 
-use murakumo::{EmberPass, Emitter, GlowPass};
+use murakumo::{EmberPass, Emitter, GlowPass, SoapBubble, SoapPass};
 
 use crate::fx_3d::Fx3DState;
 use crate::hanabi::ToWorld;
@@ -89,6 +91,8 @@ pub struct SceneSlot {
     materials: Option<MaterialScene>,
     /// 花火。 初めて花火を描く時に作る。
     fireworks: Option<FireworkScene>,
+    /// シャボン玉。 初めて出す時に作る。
+    bubbles: Option<BubbleScene>,
 }
 
 impl SceneSlot {
@@ -109,6 +113,9 @@ impl SceneSlot {
         if state.hanabi.is_empty() && let Some(f) = self.fireworks.as_mut() {
             f.glow.release();
         }
+        if state.bubbles.is_empty() && let Some(b) = self.bubbles.as_mut() {
+            b.soap.release();
+        }
         if state.is_empty() {
             return;
         }
@@ -124,6 +131,14 @@ impl SceneSlot {
                 .get_or_insert_with(|| FireworkScene::new(device, ctx.surface_format, ctx.depth_format));
             f.gather(ctx, &view, state);
             &*f
+        });
+        // シャボン玉も、 玉どうしを別の面で重ねてから乗せる。
+        let bubbles = (!state.bubbles.is_empty()).then(|| {
+            let b = self
+                .bubbles
+                .get_or_insert_with(|| BubbleScene::new(device, ctx.surface_format, ctx.depth_format));
+            b.gather(ctx, &view, state);
+            &*b
         });
         let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("hanabifx-3d"),
@@ -151,6 +166,9 @@ impl SceneSlot {
         });
         if let Some(m) = self.materials.as_mut().filter(|_| !state.bursts.is_empty()) {
             m.render(device, queue, &mut pass, &view, state);
+        }
+        if let Some(b) = bubbles {
+            b.soap.composite(&mut pass);
         }
         if let Some(f) = fireworks {
             f.glow.composite(queue, &mut pass);
@@ -219,6 +237,26 @@ impl FireworkScene {
         self.embers.render(ctx.device, ctx.queue, &mut pass, &self.emitters);
         drop(pass);
         self.glow.blur(ctx.encoder);
+    }
+}
+
+/// シャボン玉一式。
+struct BubbleScene {
+    soap: SoapPass,
+    /// 毎フレーム詰め直す列 (確保し直さないよう使い回す)。
+    list: Vec<SoapBubble>,
+}
+
+impl BubbleScene {
+    fn new(device: &wgpu::Device, color: wgpu::TextureFormat, depth: wgpu::TextureFormat) -> Self {
+        Self { soap: SoapPass::new(device, color, Some(depth)), list: Vec::new() }
+    }
+
+    fn gather(&mut self, ctx: &mut sabitori::SceneRenderContext, view: &View, state: &Fx3DState) {
+        self.list.clear();
+        state.bubbles.collect(&view.to_world(), &mut self.list);
+        let (eye, proj) = (view.view.to_cols_array_2d(), view.proj.to_cols_array_2d());
+        self.soap.draw(ctx.device, ctx.queue, ctx.encoder, eye, proj, (ctx.width, ctx.height), &self.list);
     }
 }
 
@@ -517,7 +555,7 @@ mod tests {
         let Some(mut off) = Offscreen::new() else { return };
         let mut state = Fx3DState::default();
         // 左に球、 右の上端近くで花火 (その場で開く)。
-        state.burst(100.0, 200.0, &params(FxMaterial::BUBBLE));
+        state.burst(100.0, 200.0, &params(FxMaterial::from_slug("glass").expect("glass")));
         state.burst(500.0, 100.0, &params(FxMaterial::Hanabi));
         for _ in 0..12 {
             state.tick(1.0 / 60.0);
@@ -599,6 +637,16 @@ mod tests {
             state.burst(320.0, 260.0, &params(m));
             shoot(&mut off, &mut state, &m.slug(), &[12]);
         }
+    }
+
+    /// クリックで出した時と同じ、 実際の画面に近い大きさで。
+    #[test]
+    #[ignore = "見た目の確認用 (画像を書き出すだけ)"]
+    fn シャボン玉の見た目を書き出す() {
+        let mut off = Offscreen::sized((1280, 800), 2).expect("gpu");
+        let mut state = Fx3DState::default();
+        state.burst(640.0, 500.0, &FxParams { count: 12, spread: 360.0, ..params(FxMaterial::BUBBLE) });
+        shoot(&mut off, &mut state, "bubble", &[6, 14, 30, 60, 84, 96, 108, 120]);
     }
 
     /// 花火は遠近と細かい粒が見え方を左右するので、 実際の画面に近い大きさで描く。

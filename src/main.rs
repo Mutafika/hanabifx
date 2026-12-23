@@ -16,6 +16,7 @@
 //! - 設定 GUI: +/- ボタン (drag slider 無し) で各 param を編集、 変更は
 //!   即時 fx 反映 + TOML 永続化
 
+mod bubble;
 mod config;
 mod fx_3d;
 mod fx_3d_render;

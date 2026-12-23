@@ -10,7 +10,7 @@ mod style;
 use murakumo::Emitter;
 
 use crate::config::{FxPalette, FxParams};
-use crate::palette::pick_color;
+use crate::palette::{linear, pick_color};
 use crate::rng::Rng;
 use style::{Ember, Style, COMBOS, FLORET, FLORETS, GOLD, IGNITION, ROCKET_EMBER, STYLES};
 
@@ -462,11 +462,6 @@ fn hash(a: u32, b: u32) -> f32 {
     h = (h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D);
     h = (h ^ (h >> 12)).wrapping_mul(0x297A_2D39);
     ((h ^ (h >> 15)) >> 8) as f32 / (1 << 24) as f32
-}
-
-/// 画面用の色 (sRGB) を、 光の足し算ができる linear に直す。
-fn linear(c: sabitori::Color) -> Vec3 {
-    [c.r, c.g, c.b].map(|v| v.powf(2.2))
 }
 
 /// 淡い色を、 炎色反応らしい濃さにする。 灰色は灰色のまま。

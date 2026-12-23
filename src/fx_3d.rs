@@ -11,6 +11,7 @@
 //! with proper depth and shading.
 
 use crate::config::FxParams;
+use crate::bubble::BubbleState;
 use crate::hanabi::HanabiState;
 use crate::material::FxMaterial;
 use crate::palette::pick_color;
@@ -112,6 +113,8 @@ pub struct Fx3DState {
     pub bursts: Vec<Fx3DBurst>,
     /// 花火はマテリアルの球ではなく火花の帯で描くので、 別に持つ。
     pub hanabi: HanabiState,
+    /// シャボン玉も専用の描き方なので、 別に持つ。
+    pub bubbles: BubbleState,
     rng: Rng,
 }
 
@@ -125,10 +128,11 @@ impl Fx3DState {
     /// = 30 so a 6-px slider value renders as a 0.2-unit sphere ≈
     /// 6 px on screen).
     pub fn burst(&mut self, x: f32, y: f32, params: &FxParams) {
-        // 自前の複合 2 つは、 球を撒く下の共通ループを通らない (それぞれ
+        // 花火・シャボン玉・Boom は、 球を撒く下の共通ループを通らない (それぞれ
         // 粒ごとに見た目 / 動き / 寿命が違う)。
         let material_index = match params.material {
             FxMaterial::Hanabi => return self.hanabi.launch(x, y, params),
+            FxMaterial::BUBBLE => return self.bubbles.launch(x, y, params),
             FxMaterial::Boom => return self.burst_boom(x, y, params),
             FxMaterial::Murakumo(k) => k,
         };
@@ -298,15 +302,17 @@ impl Fx3DState {
         }
         self.bursts.retain(|b| b.alive());
         self.hanabi.tick(dt);
+        self.bubbles.tick(dt);
     }
 
     pub fn is_empty(&self) -> bool {
-        self.bursts.is_empty() && self.hanabi.is_empty()
+        self.bursts.is_empty() && self.hanabi.is_empty() && self.bubbles.is_empty()
     }
 
     pub fn clear(&mut self) {
         self.bursts.clear();
         self.hanabi.clear();
+        self.bubbles.clear();
     }
 }
 
@@ -359,7 +365,7 @@ mod tests {
     #[test]
     fn 寿命が切れたら消える() {
         let mut s = Fx3DState::default();
-        s.burst(0.0, 0.0, &params(FxMaterial::BUBBLE, 4, 0.5));
+        s.burst(0.0, 0.0, &params(FxMaterial::LIGHTNING, 4, 0.5));
         s.tick(1.0);
         assert!(s.bursts.is_empty());
     }
@@ -374,11 +380,13 @@ mod tests {
     }
 
     #[test]
-    fn 花火は球を使わず_clear_で消える() {
-        let mut s = Fx3DState::default();
-        s.burst(500.0, 800.0, &params(FxMaterial::Hanabi, 8, 1.0));
-        assert!(s.bursts.is_empty() && !s.is_empty());
-        s.clear();
-        assert!(s.is_empty());
+    fn 花火とシャボン玉は球を使わず_clear_で消える() {
+        for material in [FxMaterial::Hanabi, FxMaterial::BUBBLE] {
+            let mut s = Fx3DState::default();
+            s.burst(500.0, 800.0, &params(material, 8, 1.0));
+            assert!(s.bursts.is_empty() && !s.is_empty(), "{material:?}");
+            s.clear();
+            assert!(s.is_empty(), "{material:?}");
+        }
     }
 }

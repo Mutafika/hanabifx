@@ -1544,7 +1544,7 @@ dependencies = [
 [[package]]
 name = "murakumo"
 version = "0.1.0"
-source = "git+https://github.com/Mutafika/murakumo#48a0cb335bf1e4cf253d8d12732ec41f815c9f63"
+source = "git+https://github.com/Mutafika/murakumo#43752501cd84b836c49aaa21e76225c69a53e9e3"
 dependencies = [
  "bytemuck",
  "glam",

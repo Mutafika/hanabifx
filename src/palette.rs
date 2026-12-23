@@ -36,6 +36,11 @@ pub fn pick_color(palette: FxPalette, i: usize, t: f32, seed: u32) -> Color {
     }
 }
 
+/// 画面用の色 (sRGB) を、 光の足し算や掛け算ができる linear に直す。
+pub fn linear(c: Color) -> [f32; 3] {
+    [c.r, c.g, c.b].map(|v| v.powf(2.2))
+}
+
 fn hsv_to_rgb(h: f32, s: f32, v: f32, a: f32) -> Color {
     let h6 = (h.fract() * 6.0 + 6.0) % 6.0;
     let c = v * s;
