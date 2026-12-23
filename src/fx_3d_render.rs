@@ -14,9 +14,7 @@ use std::sync::Arc;
 
 use murakumo::{Spark, SparkPass};
 
-use crate::config::{Config, FxRenderMode};
 use crate::fx_3d::Fx3DState;
-use crate::material::FxMaterial;
 
 /// Screen scale of the 3D scene: one world unit = this many logical px
 /// on the z=0 plane. The murakumo shaders ray-march a unit sphere, so a
@@ -40,6 +38,9 @@ const INSTANCE_ROUGHNESS: f32 = 0.4;
 /// instead of global time, so every burst animates from phase 0.
 const INSTANCE_MODE_PER_BURST_TIME: f32 = -1.0;
 
+/// 球のマテリアルが下のデスクトップを隠す量。 小さいと Bubble や Glass が白い
+/// ウィンドウの上で見えなくなる。 球どうしは火花ほど重ならないので上限まで使う。
+const MATERIAL_COVERAGE: f32 = 1.0;
 /// 火花が下のデスクトップを隠す量。 小さいと白いウィンドウの上で色が飛び、
 /// 1 に近いほど火花どうしの重なりが光らなくなる。
 const SPARK_COVERAGE: f32 = 0.8;
@@ -103,7 +104,7 @@ impl SceneSlot {
         }
     }
 
-    pub fn render(&mut self, ctx: &mut sabitori::SceneRenderContext, state: &Fx3DState, cfg: &Config) {
+    pub fn render(&mut self, ctx: &mut sabitori::SceneRenderContext, state: &Fx3DState) {
         if state.is_empty() {
             return;
         }
@@ -140,7 +141,7 @@ impl SceneSlot {
             multiview_mask: None,
         });
         if let Some(m) = self.materials.as_mut().filter(|_| !state.bursts.is_empty()) {
-            m.render(device, queue, &mut pass, &view, state, cfg);
+            m.render(device, queue, &mut pass, &view, state);
         }
         // 火花は最後。 深度を書かないので球の後ろには隠れ、 手前では重なって光る。
         if !self.spark_buf.is_empty() {
@@ -229,6 +230,7 @@ impl MaterialScene {
             None,
         );
         let mut mat_pass = murakumo::MaterialPass::new(&renderer);
+        mat_pass.set_coverage(MATERIAL_COVERAGE);
         mat_pass.update_lights(&gpu.queue, &seimei::LightUniform::default_lighting());
         for (slot, v) in BOOM_PARAMS {
             mat_pass.set_param(BOOM_MATERIAL, slot, v);
@@ -243,7 +245,6 @@ impl MaterialScene {
         pass: &mut wgpu::RenderPass<'_>,
         view: &View,
         state: &Fx3DState,
-        cfg: &Config,
     ) {
         let Some(mesh) = self.renderer.get_mesh(SPHERE_MESH) else {
             return;
@@ -261,16 +262,6 @@ impl MaterialScene {
         };
         self.mat_pass.update_camera(queue, &cam_uniform, self.started_at.elapsed().as_secs_f32());
 
-        // Material params are global per material, so two triggers on
-        // the same material with different hues: last one wins.
-        for p in [&cfg.mouse, &cfg.right, &cfg.double, &cfg.key] {
-            if p.render_mode != FxRenderMode::Effects3D {
-                continue;
-            }
-            if let (FxMaterial::Murakumo(k), Some(slot)) = (p.material, p.material.hue_slot()) {
-                self.mat_pass.set_param(k, slot, p.hue_3d);
-            }
-        }
         self.mat_pass.upload_params(queue);
 
         let draws: Vec<murakumo::MaterialDraw> = state
@@ -296,6 +287,7 @@ impl MaterialScene {
                         model_id: seimei::MODEL_STANDARD,
                     },
                     layer: murakumo::LayerInstance::none(),
+                    params: b.shader_params,
                 }
             })
             .collect();
@@ -318,6 +310,8 @@ fn camera(logical_w: f32, logical_h: f32) -> (glam::Mat4, glam::Mat4, glam::Vec3
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{FxParams, FxRenderMode};
+    use crate::material::FxMaterial;
 
     const W: u32 = 640;
     const H: u32 = 400;
@@ -391,7 +385,7 @@ mod tests {
                 height: H,
                 scale_factor: 1.0,
             };
-            self.slot.render(&mut ctx, state, &Config::default());
+            self.slot.render(&mut ctx, state);
             encoder.copy_texture_to_buffer(
                 color.as_image_copy(),
                 wgpu::TexelCopyBufferInfo {
@@ -408,8 +402,8 @@ mod tests {
         }
     }
 
-    fn params(material: FxMaterial) -> crate::config::FxParams {
-        let mut p = crate::config::FxParams {
+    fn params(material: FxMaterial) -> FxParams {
+        let mut p = FxParams {
             render_mode: FxRenderMode::Effects3D,
             material,
             ..Default::default()
@@ -470,23 +464,78 @@ mod tests {
         assert!(half(true) > 100 && half(false) > 100, "左 {} 右 {}", half(true), half(false));
     }
 
-    /// 目で見るための書き出し。 `HANABIFX_SNAPSHOT_DIR=<dir> cargo test -- --ignored 花火の見た目`
+    #[test]
+    fn 同じマテリアルでも一個ごとに色相を変えられる() {
+        let Some(mut off) = Offscreen::new() else { return };
+        let mut state = Fx3DState::default();
+        // 左は赤、 右は青の炎。 後から上げた方の色に揃ってしまわないこと。
+        let fire = FxMaterial::from_slug("fire").expect("fire");
+        for (x, hue) in [(160.0, 0.0), (480.0, 0.66)] {
+            state.burst(x, 250.0, &FxParams { hue_3d: hue, palette: crate::config::FxPalette::Mono, ..params(fire) });
+        }
+        for _ in 0..12 {
+            state.tick(1.0 / 60.0);
+        }
+        let img = off.draw(&state);
+        // BGRA の (赤, 青) の合計。
+        let sum = |left: bool| {
+            let side = img.iter().enumerate().filter(|(i, _)| ((*i as u32 % W) < W / 2) == left);
+            side.fold((0u64, 0u64), |(r, b), (_, p)| (r + p[2] as u64, b + p[0] as u64))
+        };
+        let (left, right) = (sum(true), sum(false));
+        assert!(left.0 > left.1 * 2, "左は赤 (赤, 青) = {left:?}");
+        assert!(right.1 > right.0 * 2, "右は青 (赤, 青) = {right:?}");
+    }
+
+    #[test]
+    fn 白い画面の上でも_bubble_が白く飛ばない() {
+        let Some(mut off) = Offscreen::new() else { return };
+        let mut state = Fx3DState::default();
+        state.burst(320.0, 260.0, &params(FxMaterial::BUBBLE));
+        for _ in 0..12 {
+            state.tick(1.0 / 60.0);
+        }
+        // 明るい下地に premultiplied のまま重ね、 3 色とも振り切れた画素を数える。
+        const PAPER: u32 = 238;
+        let (mut drawn, mut blown) = (0, 0);
+        for [b, g, r, a] in off.draw(&state) {
+            if a == 0 && b.max(g).max(r) == 0 {
+                continue;
+            }
+            drawn += 1;
+            let over = |c: u8| c as u32 + PAPER * (255 - a as u32) / 255;
+            blown += [b, g, r].into_iter().all(|c| over(c) >= 255) as u32;
+        }
+        assert!(drawn > 500, "描けている画素 {drawn}");
+        assert!(blown * 50 < drawn, "白く飛んだ画素 {blown} / {drawn}");
+    }
+
+    /// 目で見るための書き出し (640x400 の BGRA)。
+    /// `HANABIFX_SNAPSHOT_DIR=<dir> cargo test -- --ignored 見た目を書き出す`
     #[test]
     #[ignore = "見た目の確認用 (画像を書き出すだけ)"]
-    fn 花火の見た目を書き出す() {
+    fn 見た目を書き出す() {
         let dir = std::env::var("HANABIFX_SNAPSHOT_DIR").expect("HANABIFX_SNAPSHOT_DIR");
         let mut off = Offscreen::new().expect("gpu");
         let mut state = Fx3DState::default();
-        for shell in 0..4 {
-            state.burst(320.0, 390.0, &params(FxMaterial::Hanabi));
-            for frame in 1..=150 {
+        let mut shoot = |state: &mut Fx3DState, name: &str, frames: &[u32]| {
+            for frame in 1..=frames.iter().copied().max().unwrap_or(0) {
                 state.tick(1.0 / 60.0);
-                if [18, 36, 60, 90].contains(&frame) {
-                    let bytes: Vec<u8> = off.draw(&state).into_iter().flatten().collect();
-                    std::fs::write(format!("{dir}/shell{shell}_f{frame:03}.bgra"), bytes).expect("write");
+                if frames.contains(&frame) {
+                    let bytes: Vec<u8> = off.draw(state).into_iter().flatten().collect();
+                    std::fs::write(format!("{dir}/{name}_f{frame:03}.bgra"), bytes).expect("write");
                 }
             }
             state.clear();
+        };
+        // 花火は 1 発ごとに種類が変わるので 4 発。
+        for shell in 0..4 {
+            state.burst(320.0, 390.0, &params(FxMaterial::Hanabi));
+            shoot(&mut state, &format!("hanabi{shell}"), &[18, 36, 60, 90]);
+        }
+        for m in FxMaterial::all().filter(|m| *m != FxMaterial::Hanabi) {
+            state.burst(320.0, 260.0, &params(m));
+            shoot(&mut state, &m.slug(), &[12]);
         }
     }
 

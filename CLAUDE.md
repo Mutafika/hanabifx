@@ -19,6 +19,6 @@ git (GitHub) は配布用。出すときだけ反映する。
 ## 確認
 
 - `cargo test` には実 GPU に描いて画素を見るテストが入っている (GPU が無ければ飛ばす)
-- 花火の見た目は `HANABIFX_SNAPSHOT_DIR=<dir> cargo test -- --ignored 花火の見た目` で書き出して見る
+- 花火と全マテリアルの見た目は `HANABIFX_SNAPSHOT_DIR=<dir> cargo test -- --ignored 見た目を書き出す` で書き出して見る
 - デバッグ版を起動すると、はみ出した要素に黄色と黒の縞が出る (sabitori の開発用表示)。
   画面に出して確かめるときはリリース版を使う

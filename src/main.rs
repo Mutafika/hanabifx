@@ -425,13 +425,12 @@ impl DeclarativeApp for HanabiFx {
     }
 
     fn render_extra_scene(&mut self, key: &str, ctx: &mut sabitori::SceneRenderContext) {
-        let cfg = self.cfg.lock().map(|g| *g).unwrap_or_default();
         match key {
             FX_WINDOW_KEY => {
                 let Ok(state) = self.fx.lock() else { return };
-                self.fx_scene.render(ctx, &state.d3, &cfg);
+                self.fx_scene.render(ctx, &state.d3);
             }
-            PREVIEW_WINDOW_KEY => self.preview_scene.render(ctx, &self.preview.pools().d3, &cfg),
+            PREVIEW_WINDOW_KEY => self.preview_scene.render(ctx, &self.preview.pools().d3),
             _ => {}
         }
     }

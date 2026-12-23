@@ -4,7 +4,7 @@
 //! 一覧で扱う。 設定ファイルには**名前**で書く — 番号だと、 murakumo に
 //! マテリアルが増えた時に自前の分とぶつかって、 保存済みの設定が別の物に化ける。
 
-use murakumo::{MATERIAL_COUNT, MATERIAL_NAMES};
+use murakumo::{MATERIAL_COUNT, MATERIAL_NAMES, PARAMS_PER_MATERIAL};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::config::FxParams;
@@ -125,6 +125,15 @@ impl FxMaterial {
         let FxMaterial::Murakumo(k) = self else { return None };
         murakumo::material_params(k).iter().position(|spec| spec.name == HUE_PARAM_NAME)
     }
+
+    /// 1 個ぶんのシェーダのパラメータ。 色相だけを差し替えた既定値で、 色相を
+    /// 持たない見た目では `None` (マテリアル共通の値を使う)。
+    pub fn shader_params(self, hue: f32) -> Option<[f32; PARAMS_PER_MATERIAL]> {
+        let (FxMaterial::Murakumo(k), Some(slot)) = (self, self.hue_slot()) else { return None };
+        let mut params = murakumo::default_values(k);
+        params[slot] = hue;
+        Some(params)
+    }
 }
 
 impl Serialize for FxMaterial {
@@ -215,7 +224,16 @@ mod tests {
         assert_eq!(FxMaterial::from_slug("fire").unwrap().hue_slot(), Some(6));
         assert_eq!(FxMaterial::from_slug("slash").unwrap().hue_slot(), Some(0));
         for name in ["bubble", "water", "smoke", "lava", "cloud", "explosion", "tornado", "hanabi", "boom"] {
-            assert_eq!(FxMaterial::from_slug(name).unwrap().hue_slot(), None, "{name}");
+            let m = FxMaterial::from_slug(name).unwrap();
+            assert_eq!((m.hue_slot(), m.shader_params(0.3)), (None, None), "{name}");
         }
+    }
+
+    #[test]
+    fn 色相だけを差し替える() {
+        let params = FxMaterial::Murakumo(5).shader_params(0.3).expect("Fire は色相を持つ");
+        let mut expected = murakumo::default_values(5);
+        expected[6] = 0.3;
+        assert_eq!(params, expected);
     }
 }

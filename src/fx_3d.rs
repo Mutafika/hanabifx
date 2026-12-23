@@ -34,6 +34,9 @@ pub struct Fx3DBurst {
     pub gravity: f32,
     /// Index into murakumo's `MATERIAL_NAMES`.
     pub material_index: usize,
+    /// この 1 個だけのシェーダのパラメータ (上げた時の色相)。 `None` なら
+    /// マテリアル共通の値。
+    pub shader_params: Option<[f32; murakumo::PARAMS_PER_MATERIAL]>,
     /// World-units sphere radius. Each material assumes a unit sphere
     /// internally, but the model matrix scales it to this. The render
     /// pass keeps scale ≈ 1 so the procedural shaders' hardcoded
@@ -127,6 +130,7 @@ impl Fx3DState {
             FxMaterial::Boom => return self.burst_boom(x, y, params),
             FxMaterial::Murakumo(k) => k,
         };
+        let shader_params = params.material.shader_params(params.hue_3d);
         // murakumo's procedural shaders assume the world sphere has
         // radius ~1.0 (the ray-marcher hardcodes `sphere_radius =
         // 1`). Forcing world radius = 1 keeps materials looking right
@@ -195,6 +199,7 @@ impl Fx3DState {
                 lifetime: params.lifetime,
                 gravity: params.gravity,
                 material_index,
+                shader_params,
                 radius,
                 rot_axis,
                 rot_speed,
@@ -269,6 +274,7 @@ impl Fx3DState {
                 lifetime: life * life_scale,
                 gravity,
                 material_index: mat,
+                shader_params: None,
                 radius,
                 rot_axis,
                 rot_speed,
