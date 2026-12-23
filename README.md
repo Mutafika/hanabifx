@@ -93,6 +93,17 @@ default 以外にすると膜に色が乗る。
 `material = "water"` は水しぶき。 王冠の形に跳ね、 糸が千切れて玉になり、 真ん中から水柱が上がって
 波紋が広がる。 `speed` が高さ、 `spread` が横への広がり、 `count` がしぶきの数。
 
+ほかの見た目も、 それぞれの形と出方を持つ。
+
+| 出方 | `material` |
+|---|---|
+| 飛び散る | `glass` (破片)・`metal` (ナット)・`ice` (氷の塊)・`rock` (岩)・`lava` (溶岩)・`skin` (ハート) |
+| 地面から生える | `crystal` (結晶)・`field` (岩の柱) |
+| その場に出る | `portal` (渦)・`summon` (魔法陣)・`grid` (光る床)・`shield` (半球のバリア)・`hologram` (立方体)・`aurora` (幕)・`dissolve` (燃える紙)・`slash` (斬撃)・`neon` (広がる輪) |
+| 球のまま撒く | `fire`・`smoke`・`cloud`・`tornado`・`blood`・`aura` |
+
+`count` は飛び散る物と生える物の数、 `hue_3d` は色相 (見た目を選び直すと本来の色に戻る)。
+
 光る物 (花火・稲妻・爆発) の白っぽさは `white_3d` (0 = 色のまま、 1 = 真っ白に飛ぶ。 既定 0.3)、
 にじみは `glow_3d` (0 = なし、 既定 1)、 全体の明るさは `opacity_3d`。 設定パネルでは
 White / Glow / Opacity。

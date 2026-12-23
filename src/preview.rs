@@ -6,8 +6,10 @@
 //! click-through 窓) が受け持つ。 窓で切り取られるので、 枠からはみ出した
 //! 粒子はそのまま見えなくなる。
 
-use crate::config::FxParams;
+use crate::config::{FxParams, FxRenderMode};
+use crate::figure::is_centered;
 use crate::fx_pool::FxPools;
+use crate::material::FxMaterial;
 use crate::settings_ui::Trigger;
 
 /// 1 発が消えてから次を上げるまでの間 (秒)。
@@ -16,6 +18,8 @@ const GAP_S: f32 = 0.35;
 const MIN_INTERVAL_S: f32 = 0.6;
 /// 打ち上げ位置 (枠の幅・高さに対する比)。 既定は上向きに飛ぶので下寄り。
 const EMIT_AT: (f32, f32) = (0.5, 0.7);
+/// 上へ飛ばず、 その場で広がる見た目の位置。
+const EMIT_CENTERED_AT: (f32, f32) = (0.5, 0.5);
 /// Key タブの Typed shape で飛ばす文字。
 const TYPED_LABEL: &str = "hanabi";
 
@@ -61,9 +65,17 @@ impl PreviewStage {
     fn fire(&mut self, trigger: Trigger, params: &FxParams, size: (f32, f32)) {
         // 実機と同じく、 打鍵文字を持つのは Key だけ。
         let label = (trigger == Trigger::Key).then_some(TYPED_LABEL);
-        self.pools.burst(size.0 * EMIT_AT.0, size.1 * EMIT_AT.1, params, label);
+        let at = emit_at(params);
+        self.pools.burst(size.0 * at.0, size.1 * at.1, params, label);
         self.since_burst = 0.0;
         self.shown = Some((trigger, *params));
+    }
+}
+
+fn emit_at(params: &FxParams) -> (f32, f32) {
+    match (params.render_mode, params.material) {
+        (FxRenderMode::Effects3D, FxMaterial::Murakumo(k)) if is_centered(k) => EMIT_CENTERED_AT,
+        _ => EMIT_AT,
     }
 }
 
@@ -75,7 +87,7 @@ fn interval(params: &FxParams) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{FxRenderMode, FxShape};
+    use crate::config::FxShape;
 
     const SIZE: (f32, f32) = (300.0, 200.0);
 
@@ -163,5 +175,19 @@ mod tests {
         st.tick(0.0, Trigger::Mouse, &p, SIZE);
         assert!(!st.pools().d3.is_empty());
         assert!(st.pools().d2.particles.is_empty());
+    }
+
+    #[test]
+    fn その場で広がる物は枠の真ん中に出す() {
+        let of = |slug: &str, render_mode| {
+            emit_at(&FxParams { render_mode, material: FxMaterial::from_slug(slug).expect(slug), ..params() })
+        };
+        for slug in ["portal", "neon", "summon"] {
+            assert_eq!(of(slug, FxRenderMode::Effects3D), EMIT_CENTERED_AT, "{slug}");
+        }
+        for slug in ["glass", "crystal", "shield", "fire", "hanabi"] {
+            assert_eq!(of(slug, FxRenderMode::Effects3D), EMIT_AT, "{slug}");
+        }
+        assert_eq!(of("portal", FxRenderMode::Particles2D), EMIT_AT, "2D の粒子は見た目によらない");
     }
 }

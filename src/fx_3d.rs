@@ -10,14 +10,17 @@
 //! (lightning / fire / neon / …). The result reads as a hit flash
 //! with proper depth and shading.
 
-use crate::config::FxParams;
+use crate::config::{FxPalette, FxParams};
 use crate::bubble::BubbleState;
 use crate::explosion::ExplosionState;
 use crate::hanabi::HanabiState;
 use crate::look::Look;
 use crate::material::FxMaterial;
 use crate::palette::pick_color;
+use crate::figure;
+use crate::math::smoothstep;
 use crate::rng::Rng;
+use crate::shape::Shape;
 use crate::splash::SplashState;
 use crate::thunder::ThunderState;
 use sabitori::Color;
@@ -47,6 +50,11 @@ pub struct Fx3DBurst {
     /// pass keeps scale ≈ 1 so the procedural shaders' hardcoded
     /// `sphere_radius = 1` ray-marching stays valid.
     pub radius: f32,
+    /// 模様を貼る形と、 はじめの向き。
+    pub shape: Shape,
+    pub rest: glam::Quat,
+    /// その場で大きくなって立つ物か (`false` なら飛んでいる間ほぼ同じ大きさ)。
+    pub rooted: bool,
     /// Rotation axis (unit vector) for spinning the sphere about its
     /// own centre. Each burst gets a random axis at spawn so the
     /// procedural texture sweeps differently per particle — that
@@ -87,6 +95,12 @@ impl Fx3DBurst {
     /// ease-out for the last 25%.
     pub fn scale_curve(&self) -> f32 {
         let t = (self.age / self.lifetime).clamp(0.0, 1.0);
+        if self.rooted {
+            // 勢いよく出て少し行き過ぎ、 最後は薄れながら縮む。
+            let u = (self.age / GROW_S).clamp(0.0, 1.0) - 1.0;
+            let grown = 1.0 + OVERSHOOT * u * u * u + (OVERSHOOT - 1.0) * u * u;
+            return grown * (1.0 - 0.15 * smoothstep(0.80, 1.0, t));
+        }
         if t < 0.10 {
             (t / 0.10).powf(0.6)
         } else if t > 0.75 {
@@ -104,6 +118,15 @@ impl Fx3DBurst {
         self.z += self.vz * dt;
         self.vy += self.gravity * dt;
         self.age += dt;
+    }
+    /// 今のシェーダのパラメータ。 Dissolve だけは、 燃え広がりを寿命に合わせて進める。
+    pub fn params_now(&self) -> Option<[f32; murakumo::PARAMS_PER_MATERIAL]> {
+        let mut params = self.shader_params?;
+        if self.material_index == DISSOLVE {
+            params[DISSOLVE_THRESHOLD] = 0.18 + 0.62 * (self.age / self.lifetime);
+            params[DISSOLVE_AUTO] = 0.0;
+        }
+        Some(params)
     }
     /// Current rotation angle for this burst, in radians. Render
     /// builds the model matrix as `T * R(rot_axis, angle()) * S`.
@@ -143,6 +166,11 @@ impl Fx3DState {
             FxMaterial::Boom | FxMaterial::EXPLOSION => return self.explosions.launch(x, y, params),
             FxMaterial::Murakumo(k) => k,
         };
+        let count = (params.count.max(1) as usize).min(PER_BURST_CAP_3D);
+        if let Some(made) = figure::cast(material_index, (x, y), params, count, &mut self.rng) {
+            self.bursts.extend(made);
+            return self.enforce_caps();
+        }
         let shader_params = params.material.shader_params(params.hue_3d);
         // murakumo's procedural shaders assume the world sphere has
         // radius ~1.0 (the ray-marcher hardcodes `sphere_radius =
@@ -150,22 +178,8 @@ impl Fx3DState {
         // — `params.radius` is ignored in 3D mode (the slider in the
         // settings UI is informational only).
         const WORLD_RADIUS: f32 = 1.0;
-        // Hard cap on total live bursts. murakumo materials ray-march
-        // 40 steps per fragment + per-fragment arc math, so each
-        // sphere costs O(steps × pixels). 32 concurrent + 2 per-burst
-        // is the ceiling that still hits 60fps on M2 Max.
-        const BURST_CAP: usize = 32;
-        // Per-burst particle cap. 2D's `count` slider can go to 50
-        // (great for tiny dots) but 3D materials are ~100× heavier
-        // per particle. M2 Max でも 8 個並列なら 60fps を維持できる
-        // (Lightning など重い material でも safe な上限) ので、3D
-        // セクションでも Count スライダーを露出する代わりに
-        // ここで天井を切っている。
-        const PER_BURST_CAP: usize = PER_BURST_CAP_3D;
-
         let direction = std::f32::consts::FRAC_PI_2;
         let spread_rad = params.spread.to_radians();
-        let count = (params.count.max(1) as usize).min(PER_BURST_CAP);
 
         for i in 0..count {
             let t = if count > 1 {
@@ -180,7 +194,10 @@ impl Fx3DState {
             // Slight jitter only — held near WORLD_RADIUS so the
             // procedural shaders' unit-sphere assumption holds.
             let radius = WORLD_RADIUS * (0.85 + self.rng.unit() * 0.3);
-            let color = pick_color(params.palette, i, t, self.rng.next());
+            let color = match params.palette {
+                FxPalette::Default => Color::new(1.0, 1.0, 1.0, 1.0),
+                palette => pick_color(palette, i, t, self.rng.next()),
+            };
             // Depth offset + z-velocity so bursts spread in 3 axes,
             // not just on the screen plane. Z range is small (~±0.6
             // world units, ~18 px on a 30 px/unit overlay) so the
@@ -214,6 +231,9 @@ impl Fx3DState {
                 material_index,
                 shader_params,
                 radius,
+                shape: Shape::Ball,
+                rest: glam::Quat::IDENTITY,
+                rooted: false,
                 rot_axis,
                 rot_speed,
                 pattern_seed: self.rng.range(0.0, PATTERN_SEED_MAX),
@@ -221,9 +241,18 @@ impl Fx3DState {
                 color,
             });
         }
-        if self.bursts.len() > BURST_CAP {
-            let drop_n = self.bursts.len() - BURST_CAP;
-            self.bursts.drain(0..drop_n);
+        self.enforce_caps();
+    }
+
+    /// 古い方から消して、 同時に出る数を抑える。 体積の球は 1 個が重いので別に数える。
+    fn enforce_caps(&mut self) {
+        for (balls, cap) in [(true, BALL_CAP), (false, FIGURE_CAP)] {
+            let mut over = self.bursts.iter().filter(|b| (b.shape == Shape::Ball) == balls).count().saturating_sub(cap);
+            self.bursts.retain(|b| {
+                let drop = over > 0 && (b.shape == Shape::Ball) == balls;
+                over -= usize::from(drop);
+                !drop
+            });
         }
     }
 
@@ -268,6 +297,22 @@ impl Fx3DState {
 /// M2 Max で 60fps を保つ実測上限。settings_ui の Count スライダー
 /// 表示でも参照する。
 pub const PER_BURST_CAP_3D: usize = 8;
+
+/// 同時に出ている数の上限: 体積の球 (M2 Max で 60fps を保てる数) と、 形のある物。
+const BALL_CAP: usize = 32;
+const FIGURE_CAP: usize = 160;
+
+/// Dissolve の番号と、 どこまで燃えたか・自動で往復するかのパラメータ番号。
+const DISSOLVE: usize = 13;
+const DISSOLVE_THRESHOLD: usize = 0;
+const DISSOLVE_AUTO: usize = 4;
+
+/// 画面の換算: world の 1 = この論理 px。
+pub const WORLD_PX_PER_UNIT: f32 = 30.0;
+
+/// その場に立つ物が育ち切る長さ (秒) と、 行き過ぎる度合い。
+const GROW_S: f32 = 0.24;
+const OVERSHOOT: f32 = 2.2;
 
 /// 模様の種の幅。 模様 1 つの大きさ (1 前後) より十分広ければよい。
 const PATTERN_SEED_MAX: f32 = 100.0;

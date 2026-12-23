@@ -22,22 +22,14 @@ use murakumo::{
     Blast, BlastPass, BoltPass, BoltSegment, Drop, EmberPass, Emitter, GlowPass, LiquidPass, Ripple, SoapBubble, SoapPass,
 };
 
-use crate::fx_3d::Fx3DState;
+use crate::fx_3d::{Fx3DState, WORLD_PX_PER_UNIT};
 use crate::math::ToWorld;
+use crate::shape::Shape;
 
-/// Screen scale of the 3D scene: one world unit = this many logical px
-/// on the z=0 plane. The murakumo shaders ray-march a unit sphere, so a
-/// ~30 px sphere keeps their detail readable.
-const WORLD_PX_PER_UNIT: f32 = 30.0;
 /// Vertical field of view. Must be perspective — the materials compute
 /// `view_dir` per fragment and an orthographic camera breaks the
 /// ray-marcher (every fragment but the centre misses the sphere).
 const FOV_Y: f32 = std::f32::consts::FRAC_PI_3;
-/// Icosphere subdivision. 2 = 320 tris: smooth at ~30 px, cheap enough
-/// to draw dozens of copies.
-const SPHERE_SUBDIVISIONS: u32 = 2;
-/// Mesh key inside the seimei renderer.
-const SPHERE_MESH: &str = "burst_sphere";
 /// Smallest drawn radius, so the scale envelope never collapses to 0.
 const MIN_RADIUS: f32 = 0.05;
 /// `InstanceData.material.y` — the shaders' roughness slot.
@@ -365,11 +357,9 @@ impl MaterialScene {
             dof: false,
             edge_bevel: false,
         });
-        renderer.add_mesh(
-            SPHERE_MESH,
-            &seimei::procedural::icosphere(1.0, SPHERE_SUBDIVISIONS),
-            None,
-        );
+        for shape in Shape::all() {
+            renderer.add_mesh(&shape.key(), &shape.mesh(), None);
+        }
         let mut mat_pass = murakumo::MaterialPass::new(&renderer);
         mat_pass.set_coverage(MATERIAL_COVERAGE);
         mat_pass.update_lights(&gpu.queue, &seimei::LightUniform::default_lighting());
@@ -384,10 +374,6 @@ impl MaterialScene {
         view: &View,
         state: &Fx3DState,
     ) {
-        let Some(mesh) = self.renderer.get_mesh(SPHERE_MESH) else {
-            return;
-        };
-
         let cam_uniform = seimei::CameraUniform {
             view_proj: view.view_proj().to_cols_array_2d(),
             view: view.view.to_cols_array_2d(),
@@ -406,15 +392,17 @@ impl MaterialScene {
         let draws: Vec<murakumo::MaterialDraw> = state
             .bursts
             .iter()
-            .map(|b| {
+            .filter(|b| b.age >= 0.0)
+            .filter_map(|b| {
+                let mesh = self.renderer.get_mesh(&b.shape.key())?;
                 let world = glam::Vec3::from(to_world.point([b.pos.0, b.pos.1, b.z * WORLD_PX_PER_UNIT]));
                 // Spinning about a random axis is what sells "3D ball,
                 // not a sticker" as the procedural pattern sweeps across.
-                let rot = glam::Quat::from_axis_angle(glam::Vec3::from(b.rot_axis), b.angle());
+                let rot = b.rest * glam::Quat::from_axis_angle(glam::Vec3::from(b.rot_axis), b.angle());
                 let radius = (b.radius * b.scale_curve()).max(MIN_RADIUS);
                 let model = glam::Mat4::from_scale_rotation_translation(glam::Vec3::splat(radius), rot, world);
                 let alpha = (b.alpha() * b.opacity).clamp(0.0, 1.0);
-                murakumo::MaterialDraw {
+                Some(murakumo::MaterialDraw {
                     material_index: b.material_index,
                     mesh,
                     instance: seimei::InstanceData {
@@ -426,9 +414,9 @@ impl MaterialScene {
                         model_id: seimei::MODEL_STANDARD,
                     },
                     layer: murakumo::LayerInstance::none(),
-                    params: b.shader_params,
+                    params: b.params_now(),
                     seed: b.pattern_seed,
-                }
+                })
             })
             .collect();
 
@@ -712,6 +700,19 @@ mod tests {
         let mut state = Fx3DState::default();
         state.burst(640.0, 500.0, &FxParams { count: 12, spread: 360.0, ..params(FxMaterial::BUBBLE) });
         shoot(&mut off, &mut state, "bubble", &[6, 14, 30, 60, 84, 96, 108, 120]);
+    }
+
+    /// 出てすぐ・途中・終わり近くの 3 枚ずつ。
+    #[test]
+    #[ignore = "見た目の確認用 (画像を書き出すだけ)"]
+    fn 形のある物の見た目を書き出す() {
+        let mut off = Offscreen::sized((640, 400), 2).expect("gpu");
+        let mut state = Fx3DState::default();
+        for m in FxMaterial::all().filter(|m| *m != FxMaterial::Hanabi) {
+            let frames = [6, 18, 48];
+            state.burst(320.0, 250.0, &params(m));
+            shoot(&mut off, &mut state, &m.slug(), &frames);
+        }
     }
 
     /// 稲妻・爆発・水しぶきを、 クリックで出した時と同じ形で。
