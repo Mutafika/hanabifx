@@ -54,8 +54,17 @@ const IGNITION_S: f32 = 0.16;
 /// 開いた瞬間の閃光の強さ (普段の何倍ぶん足すか) と、 消える速さ (1/s)。
 const FLASH: f32 = 3.0;
 const FLASH_DECAY: f32 = 16.0;
-/// 色が変わり始める / 変わり終わる所 (寿命に対する比)。
-const COLOR_CHANGE: (f32, f32) = (0.40, 0.58);
+/// 色が変わり始める所 (その花火の標準の寿命に対する比) と、 星ごとのばらつき。 良い玉ほど
+/// 一斉に変わる。 ばらつかせすぎると 2 色が混ざって紙吹雪に見える。
+const CHANGE_AT: f32 = 0.42;
+const CHANGE_JITTER: (f32, f32) = (0.96, 1.05);
+/// 変わりきるまでの時間 (秒) と、 その間に暗くなる深さ。
+const CHANGE_S: f32 = 0.10;
+const CHANGE_DIP: f32 = 0.6;
+/// 燃え尽きる頃の星の太さ (はじめを 1 として)。 燃えて小さくなる。
+const BURNT_WIDTH: f32 = 0.6;
+/// 燃え尽きる頃の光の筋の長さ (はじめを 1 として)。 遅くなった星も点に見えないように。
+const LATE_STREAK: f32 = 3.0;
 /// 頭が消え始める所 (寿命に対する比)。
 const FADE_FROM: f32 = 0.75;
 /// 頭のちらつきの速さ (1/s)。
@@ -138,7 +147,7 @@ impl Shell {
             head_color: scale(IGNITION, ROCKET_HEAD * gain),
             head_width: ROCKET_WIDTH_PX * to.per_px,
             seed: self.serial as u32,
-            ..shedding(&ROCKET_EMBER, gain, to)
+            ..shedding(&ROCKET_EMBER, GOLD, gain, to)
         }
     }
 }
@@ -153,11 +162,14 @@ struct Star {
     age: f32,
     life: f32,
     width_px: f32,
-    /// 前半と後半の色。
+    /// 前半と後半の色と、 変わり始める時刻 (秒)。
     colors: [Vec3; 2],
+    change_at: f32,
     /// 頭の明るさ (`look` の倍率を掛けた後)。
     head: f32,
     look: Look,
+    /// 頭が引く光の筋の長さ (秒)。
+    streak_s: f32,
     ember: &'static Ember,
     /// 火の粉をこぼし続ける長さ (秒)。
     shed_s: f32,
@@ -181,11 +193,24 @@ impl Star {
         ]
     }
 
+    /// どこまで燃えたか (0..=1)。
+    fn burnt(&self) -> f32 {
+        (self.age / self.life).clamp(0.0, 1.0)
+    }
+
+    /// 今の星の色と、 色変わりの進み (0..1)。
+    fn color(&self) -> (Vec3, f32) {
+        let t = smoothstep(self.change_at, self.change_at + CHANGE_S, self.age);
+        (mix(self.colors[0], self.colors[1], t), t)
+    }
+
     /// 頭の光。 白く着火してから色が出て、 途中で変わり、 終わり際に消える。
     /// 着火の白さと閃光は `look.white` に比例し、 0 なら最初から星の色で開く。
     fn head_light(&self) -> Vec3 {
-        let u = (self.age / self.life).clamp(0.0, 1.0);
-        let color = mix(self.colors[0], self.colors[1], smoothstep(COLOR_CHANGE.0, COLOR_CHANGE.1, u));
+        let u = self.burnt();
+        let (color, changed) = self.color();
+        // 次の薬に火が移る間、 いったん暗くなる。
+        let dip = if self.colors[0] == self.colors[1] { 0.0 } else { CHANGE_DIP * 4.0 * changed * (1.0 - changed) };
         let unlit = 1.0 - smoothstep(0.0, IGNITION_S, self.age);
         let color = mix(color, IGNITION, self.look.white * unlit);
         let flash = 1.0 + self.look.white * FLASH * (-self.age * FLASH_DECAY).exp();
@@ -193,10 +218,11 @@ impl Star {
         // 火は一定には燃えない。 終わり際のちらつきはその強いもの。
         let depth = if self.twinkle { 0.3 + 0.7 * smoothstep(0.5, 0.8, u) } else { 0.3 };
         let flicker = 1.0 - depth * hash(self.seed, (self.age * FLICKER_HZ) as u32);
-        scale(color, self.head * flash * fade * flicker)
+        scale(color, self.head * flash * fade * flicker * (1.0 - dip))
     }
 
     fn emitter(&self, to: &ToWorld) -> Emitter {
+        let toward = |end: f32| 1.0 + (end - 1.0) * self.burnt();
         Emitter {
             origin: to.point(self.origin),
             drag: self.drag,
@@ -206,9 +232,11 @@ impl Star {
             burn_s: self.life,
             shed_s: self.shed_s,
             head_color: self.head_light(),
-            head_width: self.width_px * to.per_px,
+            head_width: self.width_px * toward(BURNT_WIDTH) * to.per_px,
+            core: 1.0,
+            streak_s: self.streak_s * toward(LATE_STREAK),
             seed: self.seed,
-            ..shedding(self.ember, self.look.gain, to)
+            ..shedding(self.ember, self.color().0, self.look.gain, to)
         }
     }
 
@@ -221,10 +249,11 @@ impl Star {
     }
 }
 
-/// `Emitter` のうち、 火の粉の性格の部分。
-fn shedding(ember: &Ember, gain: f32, to: &ToWorld) -> Emitter {
+/// `Emitter` のうち、 火の粉の性格の部分。 `color` はこぼす星の色。
+fn shedding(ember: &Ember, color: Vec3, gain: f32, to: &ToWorld) -> Emitter {
     Emitter {
-        ember_color: scale(GOLD, ember.brightness * gain),
+        ember_color: scale(if ember.tinted { color } else { GOLD }, ember.brightness * gain),
+        hold: if ember.tinted { 1.0 } else { 0.0 },
         ember_width: ember.width_px * to.per_px,
         rate: ember.rate,
         life: ember.life,
@@ -347,8 +376,10 @@ impl HanabiState {
                     life,
                     width_px: style.width_px,
                     colors,
+                    change_at: p.lifetime * style.life * CHANGE_AT * self.rng.range(CHANGE_JITTER.0, CHANGE_JITTER.1),
                     head: look.gain * style.head * self.rng.range(HEAD_JITTER.0, HEAD_JITTER.1),
                     look,
+                    streak_s: style.streak_s,
                     ember: &style.ember,
                     shed_s: life * style.shed_until,
                     twinkle: style.twinkle,
@@ -388,8 +419,10 @@ impl HanabiState {
                 life,
                 width_px: FLORET.width_px,
                 colors: [color; 2],
+                change_at: 0.0,
                 head: parent.look.gain * FLORET.head * self.rng.range(HEAD_JITTER.0, HEAD_JITTER.1),
                 look: parent.look,
+                streak_s: FLORET.streak_s,
                 ember: &FLORET.ember,
                 shed_s: life * FLORET.shed_until,
                 twinkle: true,
@@ -597,7 +630,9 @@ mod tests {
             life: 2.0,
             width_px: 1.0,
             colors: [GOLD; 2],
+            change_at: 0.0,
             head: 1.0,
+            streak_s: 0.0,
             look: Look::of(&FxParams::default()),
             ember: &ROCKET_EMBER,
             shed_s: 1.0,
@@ -670,7 +705,7 @@ mod tests {
         let light = |white_3d: f32, age: f32| {
             let mut s = next_style(0);
             s.launch(FROM.0, 0.0, &FxParams { white_3d, ..params() });
-            Star { head: 1.0, life: 1.0, colors: COLORS, age, ..s.stars[0].clone() }.head_light()
+            Star { head: 1.0, life: 1.0, colors: COLORS, change_at: 0.4, age, ..s.stars[0].clone() }.head_light()
         };
         let peak = |c: Vec3| c.iter().copied().fold(1e-6, f32::max);
         // 明るさは揺れるので、 一番強い成分を 1 に揃えて色だけを見る。
@@ -682,6 +717,35 @@ mod tests {
         let near = |a: Vec3, b: Vec3| length(add(a, scale(b, -1.0))) < 1e-4;
         assert!(near(tint(0.3), [1.0, 0.0, 0.0]), "前半の色");
         assert!(near(tint(0.65), [0.0, 0.0, 1.0]), "後半の色");
+    }
+
+    #[test]
+    fn 色は寿命がばらついてもほぼ一斉に変わる() {
+        let mut s = next_style(0);
+        s.launch(FROM.0, 0.0, &params());
+        let range = |f: fn(&Star) -> f32| {
+            let v: Vec<f32> = s.stars.iter().map(f).collect();
+            (v.iter().copied().fold(f32::MAX, f32::min), v.iter().copied().fold(0.0, f32::max))
+        };
+        let (change, life) = (range(|x| x.change_at), range(|x| x.life));
+        assert!(change.1 / change.0 < 1.12, "変わる時刻 {change:?}");
+        assert!(life.1 / life.0 > 1.3, "燃え尽きる時刻はばらつく {life:?}");
+        assert!(change.1 + CHANGE_S < life.0, "どの星も変わりきってから燃え尽きる");
+    }
+
+    #[test]
+    fn 牡丹の火の粉は星の色_菊の火の粉は金色() {
+        let to = ToWorld { center: (0.0, 0.0), per_px: 1.0 };
+        let blue = [0.0, 0.0, 1.0];
+        let ember = |style: usize| {
+            let mut s = next_style(style);
+            s.launch(FROM.0, 0.0, &params());
+            Star { colors: [blue; 2], ..s.stars[0].clone() }.emitter(&to)
+        };
+        let (kiku, botan) = (ember(0), ember(1));
+        assert!(kiku.ember_color[0] > kiku.ember_color[2] && kiku.hold == 0.0, "{kiku:?}");
+        assert!(botan.ember_color[0] == 0.0 && botan.ember_color[2] > 0.0 && botan.hold == 1.0, "{botan:?}");
+        assert!(botan.streak_s > kiku.streak_s, "牡丹は光の筋で見せる");
     }
 
     #[test]

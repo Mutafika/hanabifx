@@ -45,7 +45,7 @@ const INSTANCE_MODE_PER_BURST_TIME: f32 = -1.0;
 /// ウィンドウの上で見えなくなる。 球どうしは火花ほど重ならないので上限まで使う。
 const MATERIAL_COVERAGE: f32 = 1.0;
 /// 花火の光のにじみの強さ (設定の Glow が 1 の時) と、 現像の明るさ。
-const FIREWORK_BLOOM: f32 = 0.22;
+const FIREWORK_BLOOM: f32 = 0.17;
 const FIREWORK_EXPOSURE: f32 = 1.0;
 
 /// Explosion (18) tuning for the composite Boom. Param slots:
@@ -611,6 +611,22 @@ mod tests {
         for shell in 0..4 {
             state.burst(640.0, 600.0, &params(FxMaterial::Hanabi));
             shoot(&mut off, &mut state, &format!("hanabi{shell}"), &[24, 37, 48, 66, 96, 130]);
+        }
+    }
+
+    /// 色の付く花火 (菊と牡丹) だけを、 いろいろな配色で。
+    #[test]
+    #[ignore = "見た目の確認用 (画像を書き出すだけ)"]
+    fn 花火の色違いを書き出す() {
+        let mut off = Offscreen::sized((1280, 800), 2).expect("gpu");
+        let mut state = Fx3DState::default();
+        for shell in 0..16 {
+            state.burst(640.0, 600.0, &params(FxMaterial::Hanabi));
+            // 4 種類が順に回るうちの前半 2 つ。
+            if shell % 4 < 2 {
+                shoot(&mut off, &mut state, &format!("color{shell:02}"), &[46, 62, 84, 100]);
+            }
+            state.clear();
         }
     }
 
