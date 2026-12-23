@@ -7,8 +7,8 @@ git (GitHub) は配布用。出すときだけ反映する。
 
 | module | 中身 |
 |---|---|
-| `fx` | 粒子・3D マテリアル・花火の動きと描画 (`src/fx_*.rs`・`src/hanabi.rs`・`src/material.rs`・`src/palette.rs`・`src/rng.rs`) |
-| `app` | 起動・窓・入力・メニューバー・設定ファイル (`src/main.rs`・`src/fx_input_tap.rs`・`src/status_menu.rs`・`src/config.rs`) |
+| `fx` | 粒子・3D マテリアル・花火の動きと描画 (`src/fx_*.rs`・`src/hanabi.rs`・`src/hanabi/`・`src/material.rs`・`src/palette.rs`・`src/rng.rs`) |
+| `app` | 起動・窓・入力・メニューバー・設定ファイル (`src/main.rs`・`src/fx_input_tap.rs`・`src/status_menu.rs`・`src/permission.rs`・`src/config.rs`) |
 | `settings` | 設定パネルとプレビュー (`src/settings_ui.rs`・`src/preview.rs`) |
 | `packaging` | `.app` の組み立てとアイコン (`packaging/`・`scripts/`・`assets/`) |
 | `workspace` | Cargo・lock・README・ライセンス・配布設定 |

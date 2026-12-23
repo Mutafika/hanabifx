@@ -326,6 +326,12 @@ mod tests {
 
     impl Offscreen {
         fn new() -> Option<Self> {
+            Self::sized((W, H), 1)
+        }
+
+        /// 論理 `(w, h)` を `scale` 倍の画素で描く (2 = Retina)。 幅は 64 の倍数
+        /// (読み戻しの 1 行を 256 バイト境界に揃えるため)。
+        fn sized((w, h): (u32, u32), scale: u32) -> Option<Self> {
             let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
             let options = wgpu::RequestAdapterOptions::default();
             let Ok(adapter) = pollster::block_on(instance.request_adapter(&options)) else {
@@ -338,18 +344,23 @@ mod tests {
                 queue: Arc::new(queue),
                 surface_format: FORMAT,
                 depth_format: DEPTH,
-                surface_width: W,
-                surface_height: H,
-                scale_factor: 1.0,
+                surface_width: w * scale,
+                surface_height: h * scale,
+                scale_factor: scale as f32,
             };
             let mut slot = SceneSlot::default();
             slot.setup(&gpu);
             Some(Self { gpu, slot })
         }
 
-        /// 描いて BGRA を返す。
+        /// 描いて画素ごとの BGRA を返す。
         fn draw(&mut self, state: &Fx3DState) -> Vec<[u8; 4]> {
-            let size = wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 };
+            self.draw_bytes(state).chunks_exact(4).map(|p| [p[0], p[1], p[2], p[3]]).collect()
+        }
+
+        fn draw_bytes(&mut self, state: &Fx3DState) -> Vec<u8> {
+            let (width, height) = (self.gpu.surface_width, self.gpu.surface_height);
+            let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
             let texture = |format, usage| {
                 self.gpu.device.create_texture(&wgpu::TextureDescriptor {
                     label: None,
@@ -364,11 +375,10 @@ mod tests {
             };
             let color = texture(FORMAT, wgpu::TextureUsages::COPY_SRC);
             let depth = texture(DEPTH, wgpu::TextureUsages::empty());
-            // 640 * 4 = 2560 で 256 バイト境界に揃っている。
-            let row = W * 4;
+            let row = width * 4;
             let readback = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
-                size: (row * H) as u64,
+                size: (row * height) as u64,
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             });
@@ -381,9 +391,9 @@ mod tests {
                 depth_view: &depth.create_view(&Default::default()),
                 surface_format: FORMAT,
                 depth_format: DEPTH,
-                width: W,
-                height: H,
-                scale_factor: 1.0,
+                width,
+                height,
+                scale_factor: self.gpu.scale_factor,
             };
             self.slot.render(&mut ctx, state);
             encoder.copy_texture_to_buffer(
@@ -397,8 +407,7 @@ mod tests {
             self.gpu.queue.submit([encoder.finish()]);
             readback.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map"));
             self.gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
-            let data = readback.slice(..).get_mapped_range().expect("mapped");
-            data.chunks_exact(4).map(|p| [p[0], p[1], p[2], p[3]]).collect()
+            readback.slice(..).get_mapped_range().expect("mapped").to_vec()
         }
     }
 
@@ -510,32 +519,41 @@ mod tests {
         assert!(blown * 50 < drawn, "白く飛んだ画素 {blown} / {drawn}");
     }
 
-    /// 目で見るための書き出し (640x400 の BGRA)。
+    /// 目で見るための書き出し先。 `name_幅x高さ_fフレーム.bgra` で置く。
+    fn shoot(off: &mut Offscreen, state: &mut Fx3DState, name: &str, frames: &[u32]) {
+        let dir = std::env::var("HANABIFX_SNAPSHOT_DIR").expect("HANABIFX_SNAPSHOT_DIR");
+        let (w, h) = (off.gpu.surface_width, off.gpu.surface_height);
+        for frame in 1..=frames.iter().copied().max().unwrap_or(0) {
+            state.tick(1.0 / 60.0);
+            if frames.contains(&frame) {
+                std::fs::write(format!("{dir}/{name}_{w}x{h}_f{frame:03}.bgra"), off.draw_bytes(state)).expect("write");
+            }
+        }
+        state.clear();
+    }
+
     /// `HANABIFX_SNAPSHOT_DIR=<dir> cargo test -- --ignored 見た目を書き出す`
     #[test]
     #[ignore = "見た目の確認用 (画像を書き出すだけ)"]
-    fn 見た目を書き出す() {
-        let dir = std::env::var("HANABIFX_SNAPSHOT_DIR").expect("HANABIFX_SNAPSHOT_DIR");
+    fn マテリアルの見た目を書き出す() {
         let mut off = Offscreen::new().expect("gpu");
         let mut state = Fx3DState::default();
-        let mut shoot = |state: &mut Fx3DState, name: &str, frames: &[u32]| {
-            for frame in 1..=frames.iter().copied().max().unwrap_or(0) {
-                state.tick(1.0 / 60.0);
-                if frames.contains(&frame) {
-                    let bytes: Vec<u8> = off.draw(state).into_iter().flatten().collect();
-                    std::fs::write(format!("{dir}/{name}_f{frame:03}.bgra"), bytes).expect("write");
-                }
-            }
-            state.clear();
-        };
-        // 花火は 1 発ごとに種類が変わるので 4 発。
-        for shell in 0..4 {
-            state.burst(320.0, 390.0, &params(FxMaterial::Hanabi));
-            shoot(&mut state, &format!("hanabi{shell}"), &[18, 36, 60, 90]);
-        }
         for m in FxMaterial::all().filter(|m| *m != FxMaterial::Hanabi) {
             state.burst(320.0, 260.0, &params(m));
-            shoot(&mut state, &m.slug(), &[12]);
+            shoot(&mut off, &mut state, &m.slug(), &[12]);
+        }
+    }
+
+    /// 花火は遠近と細かい粒が見え方を左右するので、 実際の画面に近い大きさで描く。
+    #[test]
+    #[ignore = "見た目の確認用 (画像を書き出すだけ)"]
+    fn 花火の見た目を書き出す() {
+        let mut off = Offscreen::sized((1280, 800), 2).expect("gpu");
+        let mut state = Fx3DState::default();
+        // 1 発ごとに種類が変わるので 4 発。
+        for shell in 0..4 {
+            state.burst(640.0, 600.0, &params(FxMaterial::Hanabi));
+            shoot(&mut off, &mut state, &format!("hanabi{shell}"), &[24, 37, 48, 66, 96, 130]);
         }
     }
 

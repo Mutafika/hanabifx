@@ -19,7 +19,8 @@ fx 専用のプロセスに分離した。 結果として 120Hz / vsync 整列�
 
 - macOS (Apple Silicon 推奨)
 - Rust 1.88+ (edition 2024 / sabitori の rust-version に追従)
-- Accessibility 権限 (グローバル入力監視のため、 起動時に macOS が要求する)
+- アクセシビリティの許可 (キー入力の監視に要る。 クリックは無くても動く)。 無ければ起動時に
+  macOS の確認が出て、 許可するまで ✨ メニューにも表示される。 許可したら再起動なしで効く
 
 ## ビルド & 起動
 
@@ -37,7 +38,7 @@ scripts/bundle.sh --install   # hanabifx.app を作って ~/Applications に入�
 設定画面は左に数値、 右にプレビューと見た目の選択 (形 / マテリアル / パレット)。
 プレビュー枠では選んでいるタブの設定で花火が繰り返し上がり、 値を変えると
 その場で上げ直す (枠のクリックでも上げ直す)。 3D のマテリアルもそのまま映る。
-`.app` で使う場合、 Accessibility の許可は hanabifx.app 自身に付ける
+`.app` で使う場合、 アクセシビリティの許可は hanabifx.app 自身に付ける
 (`cargo run` で動かした時はターミナル側に付く)。
 
 初回起動時に `~/Library/Application Support/hanabifx/config.toml` がデフォルト値で書き出される。
@@ -75,7 +76,8 @@ material = "bubble"          # hanabi / boom / murakumo のマテリアル名
 # shape = "typed"            # 2D で押した文字を散らす (打鍵内容が画面に映る)
 ```
 
-`material = "hanabi"` は打ち上がって開く花火 (菊 → 牡丹 → 柳 → 千輪の順に回る)。
+`material = "hanabi"` は打ち上がって開く花火 (菊 → 牡丹 → 錦冠 → 千輪の順に回る)。
+星が火の粉をこぼしながら開き、 途中で色が変わって、 照らされた煙が残る。
 `speed` が開く速さ、 `count` が星の数、 `lifetime` が燃える時間、 `gravity` が垂れ方。
 昔の `material_index = <番号>` もそのまま読める (次に保存した時に名前へ書き換わる)。
 
@@ -98,7 +100,8 @@ v0 段階。 単一ディスプレイのみ。 2D 粒子 / 3D マテリアル / 
 
 2D 粒子は 1 個 = sabitori の Element 1 個なので、 同時表示は 512 個が上限
 (`fx_particle::PARTICLE_CAP`)。 花火は murakumo の `SparkPass` が全部を 1 回の描画命令で
-加算合成するので、 4096 個 (`hanabi::MAX_STARS`) まで出せる。
+加算合成するので、 星は 4096 個 (`hanabi::MAX_STARS`)、 火の粉は 16000 粒 (`hanabi::MAX_EMBERS`、 超えそうなら
+間引く) まで出せる。
 
 ## License
 
