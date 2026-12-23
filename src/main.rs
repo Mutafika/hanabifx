@@ -18,19 +18,24 @@
 
 mod bubble;
 mod config;
+mod explosion;
 mod fx_3d;
 mod fx_3d_render;
 mod fx_input_tap;
 mod fx_particle;
 mod fx_pool;
 mod hanabi;
+mod look;
 mod material;
+mod math;
 mod palette;
 mod permission;
 mod preview;
 mod rng;
 mod settings_ui;
+mod splash;
 mod status_menu;
+mod thunder;
 
 use std::sync::{Arc, Mutex};
 

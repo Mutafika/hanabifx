@@ -94,11 +94,11 @@ mod tests {
         let p2 = FxParams { count: 3, render_mode: FxRenderMode::Particles2D, ..FxParams::default() };
         pools.burst(0.0, 0.0, &p2, None);
         assert_eq!(pools.d2.particles.len(), 3);
-        assert!(pools.d3.bursts.is_empty());
+        assert!(pools.d3.is_empty());
 
         let p3 = FxParams { render_mode: FxRenderMode::Effects3D, ..p2 };
         pools.burst(0.0, 0.0, &p3, None);
-        assert!(!pools.d3.bursts.is_empty());
+        assert!(!pools.d3.is_empty());
         assert_eq!(pools.d2.particles.len(), 3, "2D 側は増えない");
     }
 

@@ -160,7 +160,7 @@ impl ParamSpec {
     fn applies_to(&self, material: FxMaterial) -> bool {
         match self.field {
             "hue" => material.hue_slot().is_some(),
-            "glow" | "white" => material == FxMaterial::Hanabi,
+            "glow" | "white" => material.glows(),
             _ => true,
         }
     }
@@ -929,7 +929,8 @@ mod tests {
             ["opacity", "hue", "glow", "white"].map(|f| ids.contains(&format!("p-key-{f}-inc")))
         };
         assert_eq!(rows(FxMaterial::Hanabi), [true, false, true, true]);
-        assert_eq!(rows(FxMaterial::LIGHTNING), [true, true, false, false]);
+        assert_eq!(rows(FxMaterial::LIGHTNING), [true, true, true, true]);
+        assert_eq!(rows(FxMaterial::Boom), [true, false, true, true]);
         assert_eq!(rows(FxMaterial::BUBBLE), [true, false, false, false]);
     }
 

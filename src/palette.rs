@@ -1,6 +1,7 @@
 //! パレットから粒子 1 個の色を選ぶ。 2D 粒子 / 3D マテリアル / 花火で共通。
 
 use crate::config::FxPalette;
+use crate::math::{scale, Vec3};
 use sabitori::Color;
 
 /// `i` = 粒子の番号、 `t` = 全体の中の位置 (0..=1、 Rainbow の色相)、
@@ -37,8 +38,21 @@ pub fn pick_color(palette: FxPalette, i: usize, t: f32, seed: u32) -> Color {
 }
 
 /// 画面用の色 (sRGB) を、 光の足し算や掛け算ができる linear に直す。
-pub fn linear(c: Color) -> [f32; 3] {
+pub fn linear(c: Color) -> Vec3 {
     [c.r, c.g, c.b].map(|v| v.powf(2.2))
+}
+
+/// 淡い色を、 光る物らしい濃さにする。 灰色は灰色のまま。
+pub fn vivid(c: Vec3) -> Vec3 {
+    const SATURATION: f32 = 1.7;
+    let gray = (c[0] + c[1] + c[2]) / 3.0;
+    let boosted = c.map(|v| (gray + (v - gray) * SATURATION).max(0.0));
+    scale(boosted, 1.0 / boosted.iter().copied().fold(1e-3, f32::max))
+}
+
+/// 色相 (0..=1)・彩度・明度から。
+pub fn hsv(h: f32, s: f32, v: f32) -> Color {
+    hsv_to_rgb(h, s, v, 1.0)
 }
 
 fn hsv_to_rgb(h: f32, s: f32, v: f32, a: f32) -> Color {

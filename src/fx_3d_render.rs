@@ -1,14 +1,16 @@
 //! GPU side of the 3D fx, drawn into the fx extra window through
-//! sabitori's `render_extra_scene` hook. Two independent halves share
-//! one render pass and one camera:
+//! sabitori's `render_extra_scene` hook. Independent scenes share one
+//! render pass and one camera:
 //!
 //! - [`MaterialScene`]: a seimei renderer (icosphere mesh + lights)
 //!   plus a murakumo `MaterialPass` for the ray-marched spheres
-//! - [`FireworkScene`]: murakumo's `EmberPass` + `GlowPass` for the
-//!   fireworks (`hanabi.rs`), accumulated as unclamped light and
-//!   developed onto the overlay
+//! - [`LightScene`]: fireworks, lightning and explosions (`hanabi.rs`,
+//!   `thunder.rs`, `explosion.rs`), accumulated as unclamped light in
+//!   murakumo's `GlowPass` and developed onto the overlay
 //! - [`BubbleScene`]: murakumo's `SoapPass` for the soap bubbles
 //!   (`bubble.rs`)
+//! - [`WaterScene`]: murakumo's `LiquidPass` for the splashes
+//!   (`splash.rs`)
 //!
 //! Each is built lazily on the first frame that needs it, so a 2D-only
 //! setup never touches the GPU here and a fireworks-only setup never
@@ -16,10 +18,12 @@
 
 use std::sync::Arc;
 
-use murakumo::{EmberPass, Emitter, GlowPass, SoapBubble, SoapPass};
+use murakumo::{
+    Blast, BlastPass, BoltPass, BoltSegment, Drop, EmberPass, Emitter, GlowPass, LiquidPass, Ripple, SoapBubble, SoapPass,
+};
 
 use crate::fx_3d::Fx3DState;
-use crate::hanabi::ToWorld;
+use crate::math::ToWorld;
 
 /// Screen scale of the 3D scene: one world unit = this many logical px
 /// on the z=0 plane. The murakumo shaders ray-march a unit sphere, so a
@@ -46,19 +50,9 @@ const INSTANCE_MODE_PER_BURST_TIME: f32 = -1.0;
 /// 球のマテリアルが下のデスクトップを隠す量。 小さいと Bubble や Glass が白い
 /// ウィンドウの上で見えなくなる。 球どうしは火花ほど重ならないので上限まで使う。
 const MATERIAL_COVERAGE: f32 = 1.0;
-/// 花火の光のにじみの強さ (設定の Glow が 1 の時) と、 現像の明るさ。
-const FIREWORK_BLOOM: f32 = 0.17;
-const FIREWORK_EXPOSURE: f32 = 1.0;
-
-/// Explosion (18) tuning for the composite Boom. Param slots:
-/// 0 = Force, 1 = Heat, 2 = Speed, 3 = Smoke.
-const BOOM_MATERIAL: usize = 18;
-const BOOM_PARAMS: [(usize, f32); 4] = [
-    (0, 2.5), // Force: fill the unit sphere
-    (1, 3.0), // Heat max: white-yellow core
-    (2, 2.5), // Speed: alive without overshooting the 0.3 s life
-    (3, 0.0), // Smoke off: no grey fade-out
-];
+/// 光のにじみの強さ (設定の Glow が 1 の時) と、 現像の明るさ。
+const BLOOM: f32 = 0.17;
+const EXPOSURE: f32 = 1.0;
 
 /// What `setup_extra_scene` hands us, kept until the renderer is needed.
 pub struct GpuHandles {
@@ -89,10 +83,12 @@ pub struct SceneSlot {
     gpu: Option<GpuHandles>,
     /// 球のマテリアル。 初めて球を描く時に作る。
     materials: Option<MaterialScene>,
-    /// 花火。 初めて花火を描く時に作る。
-    fireworks: Option<FireworkScene>,
+    /// 花火・稲妻・爆発。 初めて出す時に作る。
+    lights: Option<LightScene>,
     /// シャボン玉。 初めて出す時に作る。
     bubbles: Option<BubbleScene>,
+    /// 水しぶき。 初めて出す時に作る。
+    water: Option<WaterScene>,
 }
 
 impl SceneSlot {
@@ -110,11 +106,15 @@ impl SceneSlot {
     }
 
     pub fn render(&mut self, ctx: &mut sabitori::SceneRenderContext, state: &Fx3DState) {
-        if state.hanabi.is_empty() && let Some(f) = self.fireworks.as_mut() {
-            f.glow.release();
+        if !state.shines() && let Some(l) = self.lights.as_mut() {
+            l.glow.release();
+            l.blasts.release();
         }
         if state.bubbles.is_empty() && let Some(b) = self.bubbles.as_mut() {
             b.soap.release();
+        }
+        if state.splashes.is_empty() && let Some(w) = self.water.as_mut() {
+            w.liquid.release();
         }
         if state.is_empty() {
             return;
@@ -124,13 +124,13 @@ impl SceneSlot {
             self.materials = self.gpu.as_ref().and_then(MaterialScene::new);
         }
         let (device, queue) = (ctx.device, ctx.queue);
-        // 花火の光は別の面に貯めておき、 最後に重ねる。
-        let fireworks = (!state.hanabi.is_empty()).then(|| {
-            let f = self
-                .fireworks
-                .get_or_insert_with(|| FireworkScene::new(device, ctx.surface_format, ctx.depth_format));
-            f.gather(ctx, &view, state);
-            &*f
+        // 光は別の面に貯めておき、 最後に重ねる。
+        let lights = state.shines().then(|| {
+            let l = self
+                .lights
+                .get_or_insert_with(|| LightScene::new(device, ctx.surface_format, ctx.depth_format));
+            l.gather(ctx, &view, state);
+            &*l
         });
         // シャボン玉も、 玉どうしを別の面で重ねてから乗せる。
         let bubbles = (!state.bubbles.is_empty()).then(|| {
@@ -139,6 +139,11 @@ impl SceneSlot {
                 .get_or_insert_with(|| BubbleScene::new(device, ctx.surface_format, ctx.depth_format));
             b.gather(ctx, &view, state);
             &*b
+        });
+        let water = (!state.splashes.is_empty()).then(|| {
+            let w = self.water.get_or_insert_with(|| WaterScene::new(device, ctx.surface_format, ctx.depth_format));
+            w.gather(ctx, &view, state);
+            &*w
         });
         let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("hanabifx-3d"),
@@ -170,8 +175,11 @@ impl SceneSlot {
         if let Some(b) = bubbles {
             b.soap.composite(&mut pass);
         }
-        if let Some(f) = fireworks {
-            f.glow.composite(queue, &mut pass);
+        if let Some(w) = water {
+            w.liquid.composite(&mut pass);
+        }
+        if let Some(l) = lights {
+            l.glow.composite(queue, &mut pass);
         }
     }
 
@@ -201,42 +209,102 @@ impl View {
         self.proj * self.view
     }
 
+    /// murakumo の描画パスに渡す (view_proj、 射影行列の `[1][1]`)。
+    fn projection(&self) -> ([[f32; 4]; 4], f32) {
+        (self.view_proj().to_cols_array_2d(), self.proj.y_axis.y)
+    }
+
     /// 論理 px (左上原点、 y 下向き、 z は手前が正) からの換算。
     fn to_world(&self) -> ToWorld {
         ToWorld { center: (self.logical.0 / 2.0, self.logical.1 / 2.0), per_px: 1.0 / WORLD_PX_PER_UNIT }
     }
 }
 
-/// 花火一式。
-struct FireworkScene {
+/// 光を貯めて現像する物 (花火・稲妻・爆発) 一式。
+struct LightScene {
+    blasts: BlastPass,
+    bolts: BoltPass,
     embers: EmberPass,
     glow: GlowPass,
-    /// 毎フレーム詰め直す列 (確保し直さないよう使い回す)。
+    // 毎フレーム詰め直す列 (確保し直さないよう使い回す)。
+    blast_list: Vec<Blast>,
+    bolt_list: Vec<BoltSegment>,
     emitters: Vec<Emitter>,
 }
 
-impl FireworkScene {
+impl LightScene {
     fn new(device: &wgpu::Device, color: wgpu::TextureFormat, depth: wgpu::TextureFormat) -> Self {
         let mut glow = GlowPass::new(device, color, Some(depth));
-        glow.set_exposure(FIREWORK_EXPOSURE);
-        Self { embers: EmberPass::new(device), glow, emitters: Vec::new() }
+        glow.set_exposure(EXPOSURE);
+        Self {
+            blasts: BlastPass::new(device),
+            bolts: BoltPass::new(device),
+            embers: EmberPass::new(device),
+            glow,
+            blast_list: Vec::new(),
+            bolt_list: Vec::new(),
+            emitters: Vec::new(),
+        }
     }
 
     /// 光を貯めて、 にじませる所まで。 画面には [`GlowPass::composite`] が重ねる。
     fn gather(&mut self, ctx: &mut sabitori::SceneRenderContext, view: &View, state: &Fx3DState) {
-        if let Some(look) = state.hanabi.look() {
-            self.glow.set_bloom(FIREWORK_BLOOM * look.glow);
+        if let Some(look) = state.look() {
+            self.glow.set_bloom(BLOOM * look.glow);
             self.glow.set_whiten(look.white);
         }
+        self.blast_list.clear();
+        self.bolt_list.clear();
         self.emitters.clear();
-        state.hanabi.collect(&view.to_world(), &mut self.emitters);
-        let size = (ctx.width, ctx.height);
-        let proj_scale_y = view.proj.y_axis.y;
-        self.embers.update_camera(ctx.queue, view.view_proj().to_cols_array_2d(), proj_scale_y, size);
-        let mut pass = self.glow.begin(ctx.device, ctx.encoder, size);
-        self.embers.render(ctx.device, ctx.queue, &mut pass, &self.emitters);
+        let to = view.to_world();
+        state.hanabi.collect(&to, &mut self.emitters);
+        state.thunder.collect(&to, &mut self.bolt_list, &mut self.emitters);
+        state.explosions.collect(&to, &mut self.blast_list, &mut self.emitters);
+
+        let (device, queue, size) = (ctx.device, ctx.queue, (ctx.width, ctx.height));
+        let (view_proj, scale_y) = view.projection();
+        self.blasts.update_camera(queue, view_proj, scale_y, size);
+        self.bolts.update_camera(queue, view_proj, scale_y, size);
+        self.embers.update_camera(queue, view_proj, scale_y, size);
+        let smoky = !state.explosions.is_empty();
+        if smoky {
+            self.blasts.draw(device, queue, ctx.encoder, size, &self.blast_list);
+        } else {
+            self.blasts.release();
+        }
+        // 下を隠す煙が先、 足し算の火の粉が最後。
+        let mut pass = self.glow.begin(device, ctx.encoder, size);
+        if smoky {
+            self.blasts.composite(&mut pass);
+        }
+        self.bolts.render(device, queue, &mut pass, &self.bolt_list);
+        self.embers.render(device, queue, &mut pass, &self.emitters);
         drop(pass);
         self.glow.blur(ctx.encoder);
+    }
+}
+
+/// 水しぶき一式。
+struct WaterScene {
+    liquid: LiquidPass,
+    // 毎フレーム詰め直す列 (確保し直さないよう使い回す)。
+    drops: Vec<Drop>,
+    ripples: Vec<Ripple>,
+}
+
+impl WaterScene {
+    fn new(device: &wgpu::Device, color: wgpu::TextureFormat, depth: wgpu::TextureFormat) -> Self {
+        Self { liquid: LiquidPass::new(device, color, Some(depth)), drops: Vec::new(), ripples: Vec::new() }
+    }
+
+    fn gather(&mut self, ctx: &mut sabitori::SceneRenderContext, view: &View, state: &Fx3DState) {
+        self.drops.clear();
+        self.ripples.clear();
+        state.splashes.collect(&view.to_world(), &mut self.drops, &mut self.ripples);
+        let size = (ctx.width, ctx.height);
+        let (view_proj, scale_y) = view.projection();
+        self.liquid.update_camera(ctx.queue, view_proj, scale_y, size);
+        self.liquid.draw(ctx.device, ctx.queue, ctx.encoder, size, &self.drops, &self.ripples);
     }
 }
 
@@ -305,9 +373,6 @@ impl MaterialScene {
         let mut mat_pass = murakumo::MaterialPass::new(&renderer);
         mat_pass.set_coverage(MATERIAL_COVERAGE);
         mat_pass.update_lights(&gpu.queue, &seimei::LightUniform::default_lighting());
-        for (slot, v) in BOOM_PARAMS {
-            mat_pass.set_param(BOOM_MATERIAL, slot, v);
-        }
         Some(Self { renderer, mat_pass, started_at: std::time::Instant::now() })
     }
 
@@ -647,6 +712,22 @@ mod tests {
         let mut state = Fx3DState::default();
         state.burst(640.0, 500.0, &FxParams { count: 12, spread: 360.0, ..params(FxMaterial::BUBBLE) });
         shoot(&mut off, &mut state, "bubble", &[6, 14, 30, 60, 84, 96, 108, 120]);
+    }
+
+    /// 稲妻・爆発・水しぶきを、 クリックで出した時と同じ形で。
+    #[test]
+    #[ignore = "見た目の確認用 (画像を書き出すだけ)"]
+    fn 稲妻と爆発と水しぶきの見た目を書き出す() {
+        let mut off = Offscreen::sized((1280, 800), 2).expect("gpu");
+        let mut state = Fx3DState::default();
+        for (material, frames) in [
+            (FxMaterial::LIGHTNING, [2, 4, 8, 12, 16, 22, 28, 36]),
+            (FxMaterial::Boom, [2, 5, 9, 15, 24, 38, 56, 76]),
+            (FxMaterial::WATER, [3, 8, 14, 22, 32, 42, 54, 70]),
+        ] {
+            state.burst(640.0, 560.0, &FxParams { count: 12, spread: 360.0, ..params(material) });
+            shoot(&mut off, &mut state, &material.slug(), &frames);
+        }
     }
 
     /// 花火は遠近と細かい粒が見え方を左右するので、 実際の画面に近い大きさで描く。

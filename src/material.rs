@@ -38,7 +38,7 @@ const MURAKUMO_MOTION: [Motion; MATERIAL_COUNT] = [
     /*  1 Glass     */ (280.0,  500.0, 1.0),
     /*  2 Portal    */ (100.0,    0.0, 0.9),
     /*  3 Grid      */ ( 80.0,    0.0, 1.0),
-    /*  4 Water     */ (380.0,  800.0, 0.9),
+    /*  4 Water     */ (380.0,  800.0, 1.1), // しぶきの高さ、 落ちる速さ、 粒の寿命
     /*  5 Fire      */ (320.0, -260.0, 0.9),
     /*  6 Smoke     */ (120.0, -150.0, 1.8),
     /*  7 Aurora    */ (100.0,  -50.0, 2.0),
@@ -48,11 +48,11 @@ const MURAKUMO_MOTION: [Motion; MATERIAL_COUNT] = [
     /* 11 Neon      */ ( 80.0,    0.0, 0.7),
     /* 12 Shield    */ ( 60.0,    0.0, 0.9),
     /* 13 Dissolve  */ ( 90.0,  -80.0, 1.3),
-    /* 14 Lightning */ ( 50.0,    0.0, 0.35),
+    /* 14 Lightning */ (520.0,  900.0, 0.55), // 火花の勢い、 火花の重さ、 光る長さ
     /* 15 Lava      */ (300.0,  600.0, 1.0),
     /* 16 Ice       */ (320.0,  700.0, 0.9),
     /* 17 Cloud     */ (100.0, -100.0, 2.0),
-    /* 18 Explosion */ (220.0,    0.0, 0.5),
+    /* 18 Explosion */ BOOM_MOTION,
     /* 19 Tornado   */ (200.0, -200.0, 1.2),
     /* 20 Skin      */ (260.0,  500.0, 1.0),
     /* 21 Rock      */ (340.0,  900.0, 1.0),
@@ -65,12 +65,15 @@ const MURAKUMO_MOTION: [Motion; MATERIAL_COUNT] = [
 
 /// 花火: speed = 開く速さ、 gravity = 星の垂れ方、 lifetime = 星が燃える時間。
 const HANABI_MOTION: Motion = (520.0, 160.0, 1.5);
-/// Boom: lifetime だけが効く (爆発の長さ)。
-const BOOM_MOTION: Motion = (300.0, 0.0, 0.7);
+/// 爆発: speed = 火の玉の大きさと破片の勢い、 gravity = 破片の落ち方、 lifetime = 煙が
+/// 消えるまで。
+const BOOM_MOTION: Motion = (520.0, 520.0, 1.5);
 
 impl FxMaterial {
     pub const BUBBLE: FxMaterial = FxMaterial::Murakumo(0);
+    pub const WATER: FxMaterial = FxMaterial::Murakumo(4);
     pub const LIGHTNING: FxMaterial = FxMaterial::Murakumo(14);
+    pub const EXPLOSION: FxMaterial = FxMaterial::Murakumo(18);
 
     /// 設定パネルに並べる順。
     pub fn all() -> impl Iterator<Item = FxMaterial> {
@@ -124,6 +127,11 @@ impl FxMaterial {
     pub fn hue_slot(self) -> Option<usize> {
         let FxMaterial::Murakumo(k) = self else { return None };
         murakumo::material_params(k).iter().position(|spec| spec.name == HUE_PARAM_NAME)
+    }
+
+    /// 光を貯めて現像する見た目 (にじみと白飛びの設定が効く) か。
+    pub fn glows(self) -> bool {
+        matches!(self, Self::Hanabi | Self::Boom | Self::LIGHTNING | Self::EXPLOSION)
     }
 
     /// 1 個ぶんのシェーダのパラメータ。 色相だけを差し替えた既定値で、 色相を

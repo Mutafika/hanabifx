@@ -10,11 +10,11 @@ mod style;
 use murakumo::Emitter;
 
 use crate::config::{FxPalette, FxParams};
-use crate::palette::{linear, pick_color};
+use crate::look::Look;
+use crate::math::{add, hash, length, mix, scale, smoothstep, ToWorld, Vec3};
+use crate::palette::{linear, pick_color, vivid};
 use crate::rng::Rng;
 use style::{Ember, Style, COMBOS, FLORET, FLORETS, GOLD, IGNITION, ROCKET_EMBER, STYLES};
-
-type Vec3 = [f32; 3];
 
 /// `params.count` 1 つあたりの星の数。 スライダーは 2D 粒子と共用 (1..=50) で、
 /// 花火の星としてはそのままだと少なすぎる。
@@ -69,45 +69,6 @@ const LATE_STREAK: f32 = 3.0;
 const FADE_FROM: f32 = 0.75;
 /// 頭のちらつきの速さ (1/s)。
 const FLICKER_HZ: f32 = 34.0;
-
-/// `opacity_3d` の既定 (1.8) で明るさがちょうど 1 になる割り算。
-const OPACITY_UNIT: f32 = 1.8;
-
-/// 光の見せ方。 上げた時の設定を、 その花火が消えるまで持っていく。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Look {
-    /// 明るさの倍率。
-    gain: f32,
-    /// 光の周りのにじみ (1 = 既定)。
-    pub glow: f32,
-    /// 強い光が白く飛ぶ度合い (0..=1)。
-    pub white: f32,
-}
-
-impl Look {
-    fn of(params: &FxParams) -> Self {
-        Self { gain: params.opacity_3d / OPACITY_UNIT, glow: params.glow_3d, white: params.white_3d }
-    }
-}
-
-/// 論理 px から world への換算。
-#[derive(Clone, Copy)]
-pub struct ToWorld {
-    /// world の原点に来る点 (画面の中央)。
-    pub center: (f32, f32),
-    pub per_px: f32,
-}
-
-impl ToWorld {
-    pub fn point(&self, [x, y, z]: Vec3) -> Vec3 {
-        self.vector([x - self.center.0, y - self.center.1, z])
-    }
-
-    /// 向きと長さだけの量。 world は y が上向き。
-    pub fn vector(&self, [x, y, z]: Vec3) -> Vec3 {
-        scale([x, -y, z], self.per_px)
-    }
-}
 
 /// 昇っている玉。 開いた後も、 こぼした火の粉が消えるまで残す。
 struct Shell {
@@ -335,13 +296,9 @@ impl HanabiState {
         self.stars.clear();
     }
 
-    /// 画面全体の光の見せ方 (何も無ければ `None`)。 現像は 1 枚まとめて行うので、
-    /// 設定の違う花火が同時に上がっている間は、 玉と星の数で均す。
-    pub fn look(&self) -> Option<Look> {
-        let looks = self.shells.iter().map(|s| Look::of(&s.params)).chain(self.stars.iter().map(|s| s.look));
-        let (sum, n) = looks.fold(([0.0; 3], 0), |([a, b, c], n), l| ([a + l.gain, b + l.glow, c + l.white], n + 1));
-        let [gain, glow, white] = scale(sum, 1.0 / n.max(1) as f32);
-        (n > 0).then_some(Look { gain, glow, white })
+    /// 玉と星それぞれの光の見せ方。
+    pub fn looks(&self) -> impl Iterator<Item = Look> {
+        self.shells.iter().map(|s| Look::of(&s.params)).chain(self.stars.iter().map(|s| s.look))
     }
 
     /// 今燃えている物を `out` に積む。
@@ -456,43 +413,6 @@ fn cone_direction(i: usize, n: usize, spread: f32, turn: f32) -> Vec3 {
     [side * around.cos(), -up, side * around.sin()]
 }
 
-/// 2 つの数から決まる 0..1 の乱数 (同じ組なら毎回同じ)。
-fn hash(a: u32, b: u32) -> f32 {
-    let mut h = a.wrapping_mul(0x9E37_79B1) ^ b.wrapping_mul(0x85EB_CA77);
-    h = (h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D);
-    h = (h ^ (h >> 12)).wrapping_mul(0x297A_2D39);
-    ((h ^ (h >> 15)) >> 8) as f32 / (1 << 24) as f32
-}
-
-/// 淡い色を、 炎色反応らしい濃さにする。 灰色は灰色のまま。
-fn vivid(c: Vec3) -> Vec3 {
-    const SATURATION: f32 = 1.7;
-    let gray = (c[0] + c[1] + c[2]) / 3.0;
-    let boosted = c.map(|v| (gray + (v - gray) * SATURATION).max(0.0));
-    scale(boosted, 1.0 / boosted.iter().copied().fold(1e-3, f32::max))
-}
-
-fn add(a: Vec3, b: Vec3) -> Vec3 {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-fn scale(v: Vec3, k: f32) -> Vec3 {
-    v.map(|c| c * k)
-}
-
-fn mix(a: Vec3, b: Vec3, t: f32) -> Vec3 {
-    add(scale(a, 1.0 - t), scale(b, t))
-}
-
-fn length(v: Vec3) -> f32 {
-    v.iter().map(|c| c * c).sum::<f32>().sqrt()
-}
-
-fn smoothstep(lo: f32, hi: f32, x: f32) -> f32 {
-    let t = ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -601,16 +521,16 @@ mod tests {
     #[test]
     fn 光の見せ方は上げた時の設定で_混ざれば均す() {
         let mut s = HanabiState::default();
-        assert_eq!(s.look(), None);
+        assert_eq!(Look::mean(s.looks()), None);
         // 上端なので、 どちらもその場で開いて同じ数の星になる。
         let calm = FxParams { glow_3d: 0.0, white_3d: 0.0, ..params() };
         let bright = FxParams { glow_3d: 2.0, white_3d: 1.0, ..params() };
         s.launch(0.0, 0.0, &calm);
-        let look = s.look().expect("燃えている");
+        let look = Look::mean(s.looks()).expect("燃えている");
         assert_eq!((look.glow, look.white), (0.0, 0.0));
         s.fired = 0;
         s.launch(0.0, 0.0, &bright);
-        let look = s.look().expect("燃えている");
+        let look = Look::mean(s.looks()).expect("燃えている");
         assert!((look.glow - 1.0).abs() < 1e-3 && (look.white - 0.5).abs() < 1e-3, "{look:?}");
     }
 

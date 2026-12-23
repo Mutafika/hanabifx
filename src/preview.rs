@@ -161,7 +161,7 @@ mod tests {
         let mut st = PreviewStage::default();
         let p = FxParams { render_mode: FxRenderMode::Effects3D, ..params() };
         st.tick(0.0, Trigger::Mouse, &p, SIZE);
-        assert!(!st.pools().d3.bursts.is_empty());
+        assert!(!st.pools().d3.is_empty());
         assert!(st.pools().d2.particles.is_empty());
     }
 }

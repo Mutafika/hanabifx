@@ -12,10 +12,14 @@
 
 use crate::config::FxParams;
 use crate::bubble::BubbleState;
+use crate::explosion::ExplosionState;
 use crate::hanabi::HanabiState;
+use crate::look::Look;
 use crate::material::FxMaterial;
 use crate::palette::pick_color;
 use crate::rng::Rng;
+use crate::splash::SplashState;
+use crate::thunder::ThunderState;
 use sabitori::Color;
 
 pub struct Fx3DBurst {
@@ -111,10 +115,12 @@ impl Fx3DBurst {
 #[derive(Default)]
 pub struct Fx3DState {
     pub bursts: Vec<Fx3DBurst>,
-    /// 花火はマテリアルの球ではなく火花の帯で描くので、 別に持つ。
+    // ここから下は、 マテリアルの球ではなく専用の描き方をする物。
     pub hanabi: HanabiState,
-    /// シャボン玉も専用の描き方なので、 別に持つ。
+    pub thunder: ThunderState,
+    pub explosions: ExplosionState,
     pub bubbles: BubbleState,
+    pub splashes: SplashState,
     rng: Rng,
 }
 
@@ -128,12 +134,13 @@ impl Fx3DState {
     /// = 30 so a 6-px slider value renders as a 0.2-unit sphere ≈
     /// 6 px on screen).
     pub fn burst(&mut self, x: f32, y: f32, params: &FxParams) {
-        // 花火・シャボン玉・Boom は、 球を撒く下の共通ループを通らない (それぞれ
-        // 粒ごとに見た目 / 動き / 寿命が違う)。
+        // 専用の描き方をする物は、 球を撒く下の共通ループを通らない。
         let material_index = match params.material {
             FxMaterial::Hanabi => return self.hanabi.launch(x, y, params),
             FxMaterial::BUBBLE => return self.bubbles.launch(x, y, params),
-            FxMaterial::Boom => return self.burst_boom(x, y, params),
+            FxMaterial::WATER => return self.splashes.launch(x, y, params),
+            FxMaterial::LIGHTNING => return self.thunder.launch(x, y, params),
+            FxMaterial::Boom | FxMaterial::EXPLOSION => return self.explosions.launch(x, y, params),
             FxMaterial::Murakumo(k) => k,
         };
         let shader_params = params.material.shader_params(params.hue_3d);
@@ -220,99 +227,39 @@ impl Fx3DState {
         }
     }
 
-    /// Composite "Boom" spawner. A bomb going off in place: three
-    /// concentric sub-bursts at the cursor with **no radial motion**.
-    /// Earlier versions sprayed Fire particles outward, but that read
-    /// as "debris flying" rather than "a bomb went off here". Real
-    /// explosions are localized — the visual punch comes from the
-    /// flash → fireball → smoke plume sequence at one point, not
-    /// from particles travelling.
-    ///
-    /// The only non-static motion is the smoke drifting upward, which
-    /// is the realistic aftermath of an in-place detonation.
-    ///
-    /// Colours are hardcoded; multiplicative tint in the shader
-    /// preserves them directly. Palette is ignored on purpose — Boom
-    /// has its own visual identity (white flash + orange fireball +
-    /// gray smoke) and palette-tinting these into, say, blue produces
-    /// muddy magenta that doesn't read as explosive.
-    fn burst_boom(&mut self, x: f32, y: f32, params: &FxParams) {
-        // No retain / cancel. Earlier the "grows with rapid hits"
-        // problem came from Explosion(18)'s 1.33s `phase` cycle —
-        // each burst rendered the shader at a different `expand`
-        // value (0.15 → 0.95 over the cycle), so consecutive hits
-        // visibly drew bigger spheres until the cycle wrapped. We
-        // sidestep that entirely by using Fire(5), whose silhouette
-        // is a fixed cone shape — only the internal noise pattern
-        // animates over time, never the overall size. So parallel
-        // hits (mouse + key) can coexist without one cancelling
-        // the other, and each is the same size regardless of cadence.
-        let life_scale = (params.lifetime / 0.8).clamp(0.2, 3.0);
-
-        // (material, vx, vy, gravity, radius, lifetime_s, z, color_rgb).
-        // Single Explosion(18) sphere. The shader now reads
-        // material.x as a per-instance time when material.w < -0.5
-        // (set in fx_3d_render.rs), so each burst gets its own phase
-        // clock starting at 0 — consecutive Booms grow identically
-        // from a small core to a chaotic fireball within their
-        // 0.30s lifetime, instead of catching arbitrary points of
-        // a global cycle.
-        const PARTS: &[(usize, f32, f32, f32, f32, f32, f32, [f32; 3])] = &[
-            (18, 0.0, 0.0, 0.0, 1.00, 0.30, 0.0, [1.00, 0.95, 0.78]),
-        ];
-        const BURST_CAP: usize = 32;
-        for (mat, vx, vy, gravity, radius, life, z, rgb) in PARTS.iter().copied() {
-            let ax = self.rng.unit() * 2.0 - 1.0;
-            let ay = self.rng.unit() * 2.0 - 1.0;
-            let az = self.rng.unit() * 2.0 - 1.0;
-            let len = (ax * ax + ay * ay + az * az).sqrt().max(1e-4);
-            let rot_axis = [ax / len, ay / len, az / len];
-            let dir_sign = if self.rng.next() & 1 == 0 { 1.0 } else { -1.0 };
-            let rot_speed = dir_sign
-                * (std::f32::consts::TAU * (1.5 + self.rng.unit() * 3.0));
-            let vz = (self.rng.unit() - 0.5) * 1.5;
-            self.bursts.push(Fx3DBurst {
-                pos: (x, y),
-                vx,
-                vy,
-                z,
-                vz,
-                age: 0.0,
-                lifetime: life * life_scale,
-                gravity,
-                material_index: mat,
-                shader_params: None,
-                radius,
-                rot_axis,
-                rot_speed,
-                pattern_seed: self.rng.range(0.0, PATTERN_SEED_MAX),
-                opacity: params.opacity_3d,
-                color: Color::new(rgb[0], rgb[1], rgb[2], 1.0),
-            });
-        }
-        if self.bursts.len() > BURST_CAP {
-            let drop_n = self.bursts.len() - BURST_CAP;
-            self.bursts.drain(0..drop_n);
-        }
-    }
-
     pub fn tick(&mut self, dt: f32) {
         for b in &mut self.bursts {
             b.tick(dt);
         }
         self.bursts.retain(|b| b.alive());
         self.hanabi.tick(dt);
+        self.thunder.tick(dt);
+        self.explosions.tick(dt);
         self.bubbles.tick(dt);
+        self.splashes.tick(dt);
     }
 
     pub fn is_empty(&self) -> bool {
-        self.bursts.is_empty() && self.hanabi.is_empty() && self.bubbles.is_empty()
+        self.bursts.is_empty() && !self.shines() && self.bubbles.is_empty() && self.splashes.is_empty()
+    }
+
+    /// 光を貯めて現像する物 (花火・稲妻・爆発) が出ているか。
+    pub fn shines(&self) -> bool {
+        !(self.hanabi.is_empty() && self.thunder.is_empty() && self.explosions.is_empty())
+    }
+
+    /// 今光っている物の、 光の見せ方 (何も無ければ `None`)。
+    pub fn look(&self) -> Option<Look> {
+        Look::mean(self.hanabi.looks().chain(self.thunder.looks()).chain(self.explosions.looks()))
     }
 
     pub fn clear(&mut self) {
         self.bursts.clear();
         self.hanabi.clear();
+        self.thunder.clear();
+        self.explosions.clear();
         self.bubbles.clear();
+        self.splashes.clear();
     }
 }
 
@@ -329,6 +276,9 @@ const PATTERN_SEED_MAX: f32 = 100.0;
 mod tests {
     use super::*;
 
+    /// 球で描く見た目の代表 (Fire)。
+    const FIRE: FxMaterial = FxMaterial::Murakumo(5);
+
     fn params(material: FxMaterial, count: u32, lifetime: f32) -> FxParams {
         FxParams { material, count, lifetime, ..FxParams::default() }
     }
@@ -336,14 +286,14 @@ mod tests {
     #[test]
     fn burst_は_per_burst_上限で切られる() {
         let mut s = Fx3DState::default();
-        s.burst(0.0, 0.0, &params(FxMaterial::LIGHTNING, 50, 1.0));
+        s.burst(0.0, 0.0, &params(FIRE, 50, 1.0));
         assert_eq!(s.bursts.len(), PER_BURST_CAP_3D);
     }
 
     #[test]
     fn 模様の種は一個ごとに違い_出ている間は変わらない() {
         let mut s = Fx3DState::default();
-        s.burst(0.0, 0.0, &params(FxMaterial::LIGHTNING, 8, 1.0));
+        s.burst(0.0, 0.0, &params(FIRE, 8, 1.0));
         let seeds = |s: &Fx3DState| s.bursts.iter().map(|b| b.pattern_seed).collect::<Vec<_>>();
         let before = seeds(&s);
         let mut sorted = before.clone();
@@ -355,17 +305,9 @@ mod tests {
     }
 
     #[test]
-    fn boom_は複合でも_1_発ぶんだけ積む() {
-        let mut s = Fx3DState::default();
-        s.burst(0.0, 0.0, &params(FxMaterial::Boom, 8, 0.8));
-        assert_eq!(s.bursts.len(), 1);
-        assert_eq!(murakumo::MATERIAL_NAMES[s.bursts[0].material_index], "Explosion");
-    }
-
-    #[test]
     fn 寿命が切れたら消える() {
         let mut s = Fx3DState::default();
-        s.burst(0.0, 0.0, &params(FxMaterial::LIGHTNING, 4, 0.5));
+        s.burst(0.0, 0.0, &params(FIRE, 4, 0.5));
         s.tick(1.0);
         assert!(s.bursts.is_empty());
     }
@@ -374,14 +316,21 @@ mod tests {
     fn 同時に描く数は全体上限で頭打ち() {
         let mut s = Fx3DState::default();
         for _ in 0..20 {
-            s.burst(0.0, 0.0, &params(FxMaterial::LIGHTNING, 8, 5.0));
+            s.burst(0.0, 0.0, &params(FIRE, 8, 5.0));
         }
         assert_eq!(s.bursts.len(), 32);
     }
 
     #[test]
-    fn 花火とシャボン玉は球を使わず_clear_で消える() {
-        for material in [FxMaterial::Hanabi, FxMaterial::BUBBLE] {
+    fn 専用の描き方をする物は球を使わず_clear_で消える() {
+        for material in [
+            FxMaterial::Hanabi,
+            FxMaterial::BUBBLE,
+            FxMaterial::WATER,
+            FxMaterial::LIGHTNING,
+            FxMaterial::EXPLOSION,
+            FxMaterial::Boom,
+        ] {
             let mut s = Fx3DState::default();
             s.burst(500.0, 800.0, &params(material, 8, 1.0));
             assert!(s.bursts.is_empty() && !s.is_empty(), "{material:?}");

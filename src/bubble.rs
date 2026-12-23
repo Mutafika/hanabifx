@@ -7,7 +7,8 @@
 use murakumo::SoapBubble;
 
 use crate::config::{FxPalette, FxParams};
-use crate::hanabi::ToWorld;
+use crate::look::OPACITY_UNIT;
+use crate::math::{ToWorld, Vec3};
 use crate::palette::{linear, pick_color};
 use crate::rng::Rng;
 
@@ -49,10 +50,6 @@ const WOBBLE_CALM: f32 = 1.9;
 const WOBBLE_IDLE: f32 = 0.010;
 /// 既定以外のパレットの色を、 どれだけ膜に乗せるか。
 const TINT: f32 = 0.65;
-/// `opacity_3d` の既定 (1.8) で濃さがちょうど 1 になる割り算。
-const OPACITY_UNIT: f32 = 1.8;
-
-type Vec3 = [f32; 3];
 
 struct Bubble {
     pos: Vec3,
