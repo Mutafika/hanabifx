@@ -56,6 +56,12 @@ pub struct FxParams {
     /// マテリアルでは無視される。
     #[serde(default = "default_hue_3d")]
     pub hue_3d: f32,
+    /// 花火のみ: 光の周りのにじみ (0 = なし、 1 = 既定)。
+    #[serde(default = "default_glow_3d")]
+    pub glow_3d: f32,
+    /// 花火のみ: 強い光がどれだけ白く飛ぶか (0 = 色のまま、 1 = 写真のように白い)。
+    #[serde(default = "default_white_3d")]
+    pub white_3d: f32,
 }
 
 fn default_count() -> u32 {
@@ -85,6 +91,12 @@ fn default_opacity_3d() -> f32 {
 fn default_hue_3d() -> f32 {
     0.6
 }
+fn default_glow_3d() -> f32 {
+    1.0
+}
+fn default_white_3d() -> f32 {
+    0.3
+}
 
 impl Default for FxParams {
     fn default() -> Self {
@@ -102,6 +114,8 @@ impl Default for FxParams {
             material: default_material(),
             opacity_3d: default_opacity_3d(),
             hue_3d: default_hue_3d(),
+            glow_3d: default_glow_3d(),
+            white_3d: default_white_3d(),
         }
     }
 }

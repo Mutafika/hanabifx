@@ -130,9 +130,11 @@ pub struct ParamSpec {
 }
 
 /// 3D モードでだけ出す数値 param。
-const PARAM_SPECS_3D: [ParamSpec; 2] = [
+const PARAM_SPECS_3D: [ParamSpec; 4] = [
     ParamSpec { label: "Opacity", field: "opacity", min: 0.1, max: 3.0, step: 0.1, decimals: 1 },
     ParamSpec { label: "Hue", field: "hue", min: 0.0, max: 1.0, step: 0.05, decimals: 2 },
+    ParamSpec { label: "Glow", field: "glow", min: 0.0, max: 3.0, step: 0.1, decimals: 1 },
+    ParamSpec { label: "White", field: "white", min: 0.0, max: 1.0, step: 0.1, decimals: 1 },
 ];
 
 /// 表示順 = この配列の順。
@@ -154,6 +156,15 @@ impl ParamSpec {
         PARAM_SPECS.iter().chain(PARAM_SPECS_3D.iter()).find(|s| s.field == field)
     }
 
+    /// この見た目に効く項目か。 効かない行は出さない。
+    fn applies_to(&self, material: FxMaterial) -> bool {
+        match self.field {
+            "hue" => material.hue_slot().is_some(),
+            "glow" | "white" => material == FxMaterial::Hanabi,
+            _ => true,
+        }
+    }
+
     fn value(&self, p: &FxParams) -> f32 {
         match self.field {
             "count" => p.count as f32,
@@ -164,6 +175,8 @@ impl ParamSpec {
             "radius" => p.radius,
             "opacity" => p.opacity_3d,
             "hue" => p.hue_3d,
+            "glow" => p.glow_3d,
+            "white" => p.white_3d,
             _ => 0.0,
         }
     }
@@ -185,6 +198,8 @@ impl ParamSpec {
             "radius" => p.radius = v,
             "opacity" => p.opacity_3d = v,
             "hue" => p.hue_3d = v,
+            "glow" => p.glow_3d = v,
+            "white" => p.white_3d = v,
             _ => {}
         }
     }
@@ -255,7 +270,7 @@ fn left_column(cfg: &Config, active: Trigger) -> Element {
         rows.extend(
             PARAM_SPECS_3D
                 .iter()
-                .filter(|spec| spec.field != "hue" || p.material.hue_slot().is_some())
+                .filter(|spec| spec.applies_to(p.material))
                 .map(|spec| param_row(spec, p, active)),
         );
     } else {
@@ -855,9 +870,9 @@ mod tests {
         let mut c = cfg();
         let mut out = Vec::new();
         for mode in MODE_ORDER {
-            // 3D は Hue 行が出る material で (行数が一番多い)。
+            // 3D は花火で (行数が一番多い)。
             c.mouse.render_mode = mode;
-            c.mouse.material = FxMaterial::LIGHTNING;
+            c.mouse.material = FxMaterial::Hanabi;
             let built = sabitori::testing::layout(&view(&c, Trigger::Mouse), PANEL_W, PANEL_H);
             out.extend(built.hit_regions.iter().filter_map(|r| {
                 let id = r.id.clone()?;
@@ -901,6 +916,21 @@ mod tests {
             let id = format!("p-mouse-material-{}", m.slug());
             assert!(ids.iter().any(|(x, ..)| *x == id), "{id}");
         }
+    }
+
+    #[test]
+    fn その見た目に効く項目だけ行を出す() {
+        let rows = |material| {
+            let mut c = cfg();
+            c.key.render_mode = FxRenderMode::Effects3D;
+            c.key.material = material;
+            let built = sabitori::testing::layout(&view(&c, Trigger::Key), PANEL_W, PANEL_H);
+            let ids: Vec<String> = built.hit_regions.iter().filter_map(|r| r.id.clone()).collect();
+            ["opacity", "hue", "glow", "white"].map(|f| ids.contains(&format!("p-key-{f}-inc")))
+        };
+        assert_eq!(rows(FxMaterial::Hanabi), [true, false, true, true]);
+        assert_eq!(rows(FxMaterial::LIGHTNING), [true, true, false, false]);
+        assert_eq!(rows(FxMaterial::BUBBLE), [true, false, false, false]);
     }
 
     #[test]

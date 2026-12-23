@@ -44,7 +44,7 @@ const INSTANCE_MODE_PER_BURST_TIME: f32 = -1.0;
 /// 球のマテリアルが下のデスクトップを隠す量。 小さいと Bubble や Glass が白い
 /// ウィンドウの上で見えなくなる。 球どうしは火花ほど重ならないので上限まで使う。
 const MATERIAL_COVERAGE: f32 = 1.0;
-/// 花火の光のにじみの強さと、 現像の明るさ。
+/// 花火の光のにじみの強さ (設定の Glow が 1 の時) と、 現像の明るさ。
 const FIREWORK_BLOOM: f32 = 0.22;
 const FIREWORK_EXPOSURE: f32 = 1.0;
 
@@ -200,13 +200,16 @@ struct FireworkScene {
 impl FireworkScene {
     fn new(device: &wgpu::Device, color: wgpu::TextureFormat, depth: wgpu::TextureFormat) -> Self {
         let mut glow = GlowPass::new(device, color, Some(depth));
-        glow.set_bloom(FIREWORK_BLOOM);
         glow.set_exposure(FIREWORK_EXPOSURE);
         Self { embers: EmberPass::new(device), glow, emitters: Vec::new() }
     }
 
     /// 光を貯めて、 にじませる所まで。 画面には [`GlowPass::composite`] が重ねる。
     fn gather(&mut self, ctx: &mut sabitori::SceneRenderContext, view: &View, state: &Fx3DState) {
+        if let Some(look) = state.hanabi.look() {
+            self.glow.set_bloom(FIREWORK_BLOOM * look.glow);
+            self.glow.set_whiten(look.white);
+        }
         self.emitters.clear();
         state.hanabi.collect(&view.to_world(), &mut self.emitters);
         let size = (ctx.width, ctx.height);
@@ -490,6 +493,26 @@ mod tests {
     }
 
     #[test]
+    fn 花火の設定で白飛びとにじみが変わる() {
+        let Some(mut off) = Offscreen::new() else { return };
+        // 毎回同じ花火を、 開いて間もない一番明るい所で撮る。
+        let mut shot = |white_3d, glow_3d| {
+            let mut state = Fx3DState::default();
+            state.burst(320.0, 100.0, &FxParams { white_3d, glow_3d, ..params(FxMaterial::Hanabi) });
+            for _ in 0..12 {
+                state.tick(1.0 / 60.0);
+            }
+            off.draw(&state)
+        };
+        let blown = |img: &[[u8; 4]]| img.iter().filter(|p| p[..3].iter().all(|&c| c > 215)).count();
+        let (colored, photo) = (blown(&shot(0.0, 1.0)), blown(&shot(1.0, 1.0)));
+        assert!(photo > 50 && colored * 3 < photo, "白く飛んだ画素 White 0: {colored} / 1: {photo}");
+        let covered = |img: &[[u8; 4]]| img.iter().filter(|p| p[3] > 8).count();
+        let (sharp, soft) = (covered(&shot(1.0, 0.0)), covered(&shot(1.0, 2.0)));
+        assert!(soft > sharp * 3 / 2, "光る範囲 Glow 0: {sharp} / 2: {soft}");
+    }
+
+    #[test]
     fn 球と花火が同じ画面に描ける() {
         let Some(mut off) = Offscreen::new() else { return };
         let mut state = Fx3DState::default();
@@ -588,6 +611,20 @@ mod tests {
         for shell in 0..4 {
             state.burst(640.0, 600.0, &params(FxMaterial::Hanabi));
             shoot(&mut off, &mut state, &format!("hanabi{shell}"), &[24, 37, 48, 66, 96, 130]);
+        }
+    }
+
+    /// White の値ごとに、 同じ 4 種類の花火を並べて見比べる。
+    #[test]
+    #[ignore = "見た目の確認用 (画像を書き出すだけ)"]
+    fn 花火の白さ違いの見た目を書き出す() {
+        let mut off = Offscreen::sized((1280, 800), 2).expect("gpu");
+        for white in [0.0, FxParams::default().white_3d, 1.0] {
+            let mut state = Fx3DState::default();
+            for shell in 0..4 {
+                state.burst(640.0, 600.0, &FxParams { white_3d: white, ..params(FxMaterial::Hanabi) });
+                shoot(&mut off, &mut state, &format!("white{:02.0}_{shell}", white * 10.0), &[40, 54]);
+            }
         }
     }
 

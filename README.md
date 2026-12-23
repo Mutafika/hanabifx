@@ -80,6 +80,8 @@ material = "bubble"          # hanabi / boom / murakumo のマテリアル名
 星が細かい火の粉をこぼしながら開き、 途中で色が変わる。 光は明るさの上限なしで足し合わせて
 から写真のように現像するので、 重なった所は白く飛び、 強い光は周りににじむ。
 `speed` が開く速さ、 `count` が星の数、 `lifetime` が燃える時間、 `gravity` が垂れ方。
+白っぽさは `white_3d` (0 = 色のまま、 1 = 真っ白に飛ぶ。 既定 0.3)、 にじみは `glow_3d`
+(0 = なし、 既定 1)、 全体の明るさは `opacity_3d`。 設定パネルでは White / Glow / Opacity。
 昔の `material_index = <番号>` もそのまま読める (次に保存した時に名前へ書き換わる)。
 
 トリガごとの完全な FxParams は [`src/config.rs`](./src/config.rs) を参照。
