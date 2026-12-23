@@ -11,6 +11,8 @@ use std::sync::Mutex;
 /// メニューから来る操作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuCommand {
+    /// キー入力の許可が無い時だけ出る項目。
+    GrantKeyAccess,
     OpenSettings,
     TogglePause,
     Quit,
@@ -34,6 +36,8 @@ pub fn drain() -> Vec<MenuCommand> {
 /// メニューバーに出すアイコン (SF Symbols、 template なので明暗に自動追従)。
 #[cfg(target_os = "macos")]
 const ICON_SYMBOL: &str = "sparkles";
+#[cfg(target_os = "macos")]
+const LABEL_KEY_ACCESS: &str = "⚠️ キー入力の許可がありません…";
 #[cfg(target_os = "macos")]
 const LABEL_OPEN_SETTINGS: &str = "設定を開く…";
 #[cfg(target_os = "macos")]
@@ -64,6 +68,11 @@ mod platform {
         unsafe impl NSObjectProtocol for MenuTarget {}
 
         impl MenuTarget {
+            #[unsafe(method(grantKeyAccess:))]
+            fn grant_key_access(&self, _sender: Option<&AnyObject>) {
+                push(MenuCommand::GrantKeyAccess);
+            }
+
             #[unsafe(method(openSettings:))]
             fn open_settings(&self, _sender: Option<&AnyObject>) {
                 push(MenuCommand::OpenSettings);
@@ -94,6 +103,7 @@ mod platform {
     struct Installed {
         _item: Retained<NSStatusItem>,
         _target: Retained<MenuTarget>,
+        key_access_item: Retained<NSMenuItem>,
         pause_item: Retained<NSMenuItem>,
     }
 
@@ -122,16 +132,21 @@ mod platform {
         item
     }
 
-    /// メニューバーに花火アイコンを出す。 2 回目以降は何もしない。
-    pub fn install(mtm: MainThreadMarker, paused: bool) {
+    /// メニューバーに花火アイコンを出す。 出したら true、 2 回目以降は何もせず
+    /// false。
+    pub fn install(mtm: MainThreadMarker, paused: bool) -> bool {
         if INSTALLED.with(|i| i.borrow().is_some()) {
-            return;
+            return false;
         }
         let target = MenuTarget::new(mtm);
         let menu = NSMenu::new(mtm);
+        let key_access_item =
+            menu_item(mtm, LABEL_KEY_ACCESS, sel!(grantKeyAccess:), "", &target);
+        key_access_item.setHidden(true);
         let open = menu_item(mtm, LABEL_OPEN_SETTINGS, sel!(openSettings:), ",", &target);
         let pause_item = menu_item(mtm, LABEL_PAUSE, sel!(togglePause:), "", &target);
         let quit = menu_item(mtm, LABEL_QUIT, sel!(quit:), "q", &target);
+        menu.addItem(&key_access_item);
         menu.addItem(&open);
         menu.addItem(&pause_item);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
@@ -153,9 +168,19 @@ mod platform {
         item.setMenu(Some(&menu));
 
         INSTALLED.with(|i| {
-            *i.borrow_mut() = Some(Installed { _item: item, _target: target, pause_item });
+            *i.borrow_mut() = Some(Installed { _item: item, _target: target, key_access_item, pause_item });
         });
         set_paused(paused);
+        true
+    }
+
+    /// 「キー入力の許可がありません」 の項目を出し入れする。
+    pub fn set_key_access_missing(missing: bool) {
+        INSTALLED.with(|i| {
+            if let Some(inst) = i.borrow().as_ref() {
+                inst.key_access_item.setHidden(!missing);
+            }
+        });
     }
 
     /// 「一時停止」 のチェックを設定の enabled に合わせる。 設定パネル側の
@@ -171,7 +196,10 @@ mod platform {
 }
 
 #[cfg(target_os = "macos")]
-pub use platform::{install, set_paused};
+pub use platform::{install, set_key_access_missing, set_paused};
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_key_access_missing(_missing: bool) {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn set_paused(_paused: bool) {}

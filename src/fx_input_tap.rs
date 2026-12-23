@@ -170,11 +170,14 @@ fn label_for_char(c: char) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 mod platform {
+    use std::cell::RefCell;
     use std::ptr::NonNull;
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
     use block2::RcBlock;
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
     use objc2_app_kit::{NSEvent, NSEventMask, NSEventType};
 
     use super::{label_for_char, ClickTracker, FxTrigger};
@@ -182,6 +185,41 @@ mod platform {
     /// 入力 1 発ぶんの通知先。 block2 は `Fn` しか受け取らないので共有参照で
     /// 持ち回す。
     type Callback = dyn Fn(FxTrigger, f32, f32, Option<String>) + Send + Sync + 'static;
+
+    const MASK: NSEventMask = NSEventMask::LeftMouseDown
+        .union(NSEventMask::RightMouseDown)
+        .union(NSEventMask::KeyDown);
+
+    /// 他のアプリ宛てのイベントの監視。 付け直せるように block ごと持つ。
+    struct GlobalMonitor {
+        block: RcBlock<dyn Fn(NonNull<NSEvent>)>,
+        token: Option<Retained<AnyObject>>,
+    }
+
+    impl GlobalMonitor {
+        fn install(&mut self) {
+            if let Some(token) = self.token.take() {
+                // SAFETY: token は下の add が返したもの。 外すのは一度だけ。
+                unsafe { NSEvent::removeMonitor(&token) };
+            }
+            self.token = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(MASK, &self.block);
+        }
+    }
+
+    thread_local! {
+        /// main thread だけが触る。
+        static GLOBAL: RefCell<Option<GlobalMonitor>> = const { RefCell::new(None) };
+    }
+
+    /// 他のアプリ宛ての監視を付け直す。 アクセシビリティの許可が無い時に
+    /// 付けた監視には、 後から許可されてもキー入力が届かないため。
+    pub fn reinstall_global() {
+        GLOBAL.with(|g| {
+            if let Some(monitor) = g.borrow_mut().as_mut() {
+                monitor.install();
+            }
+        });
+    }
 
     /// Register a system-wide event observer. `callback` must be `Fn`
     /// (block2 only accepts immutable closures); use interior
@@ -230,16 +268,17 @@ mod platform {
             })
         };
 
-        let mask = NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::KeyDown;
+        let mut global = GlobalMonitor { block: global_block, token: None };
+        global.install();
+        GLOBAL.with(|g| *g.borrow_mut() = Some(global));
         // AppKit copies + retains the block when the monitor is
         // installed, so our `RcBlock` can drop at end of scope without
         // invalidating the registration. 返ってくる token も同様で、
         // 解除する気が無い (プロセス寿命 = 監視寿命) ので捨ててよい。
-        let _global_token = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &global_block);
         // SAFETY: ブロックは有効な NSEvent ポインタ (受け取ったものそのもの)
         // を返す。
         let _local_token =
-            unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &local_block) };
+            unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(MASK, &local_block) };
     }
 
     /// global / local 両方の監視から呼ばれる共通処理。 イベント本体は種別
@@ -296,7 +335,10 @@ mod platform {
 }
 
 #[cfg(target_os = "macos")]
-pub use platform::start;
+pub use platform::{reinstall_global, start};
+
+#[cfg(not(target_os = "macos"))]
+pub fn reinstall_global() {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn start<F>(_screen_size: std::sync::Arc<std::sync::Mutex<(f32, f32)>>, _: F)

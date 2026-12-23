@@ -25,6 +25,7 @@ mod fx_pool;
 mod hanabi;
 mod material;
 mod palette;
+mod permission;
 mod preview;
 mod rng;
 mod settings_ui;
@@ -117,6 +118,8 @@ struct HanabiFx {
     /// extra window の組み直し (プレビュー窓の出し入れ) 待ち。
     /// `take_window_reconcile` で 1 回だけ立てて返す。
     window_reconcile: bool,
+    /// キー入力の許可待ち。 許可されたら監視を付け直す。
+    key_access: permission::KeyAccess,
     cfg: Arc<Mutex<config::Config>>,
     /// プライマリディスプレイの論理サイズ。 `Arc<Mutex<...>>` で共有してる
     /// のは、 macOS のディスプレイ構成変更 (`NSApplicationDidChangeScreen-
@@ -260,6 +263,10 @@ impl HanabiFx {
     fn handle_menu_command(&mut self, cmd: status_menu::MenuCommand) -> MenuOutcome {
         use status_menu::MenuCommand;
         match cmd {
+            MenuCommand::GrantKeyAccess => {
+                permission::open_settings();
+                MenuOutcome { redraw: false, config_changed: false }
+            }
             MenuCommand::OpenSettings => {
                 self.show_settings_window();
                 MenuOutcome { redraw: true, config_changed: false }
@@ -486,7 +493,10 @@ impl DeclarativeApp for HanabiFx {
         #[cfg(target_os = "macos")]
         if let Some(mtm) = MainThreadMarker::new() {
             let paused = self.cfg.lock().map(|c| !c.enabled).unwrap_or(false);
-            status_menu::install(mtm, paused);
+            if status_menu::install(mtm, paused) && !permission::request() {
+                status_menu::set_key_access_missing(true);
+                self.key_access.wait(std::time::Instant::now());
+            }
         }
     }
 
@@ -522,6 +532,10 @@ impl DeclarativeApp for HanabiFx {
         // メニューバーの操作はここで拾う (待機中も 16ms 刻みで呼ばれる)。
         let mut redraw = false;
         let mut config_changed = false;
+        if self.key_access.poll(std::time::Instant::now(), permission::granted) {
+            fx_input_tap::reinstall_global();
+            status_menu::set_key_access_missing(false);
+        }
         for cmd in status_menu::drain() {
             let outcome = self.handle_menu_command(cmd);
             redraw |= outcome.redraw;
@@ -791,6 +805,7 @@ fn main() {
         preview: Default::default(),
         preview_scene: Default::default(),
         window_reconcile: false,
+        key_access: Default::default(),
         cfg,
         screen_size,
         edit_mode,
@@ -816,6 +831,7 @@ mod tests {
             preview: Default::default(),
             preview_scene: Default::default(),
             window_reconcile: false,
+            key_access: Default::default(),
             cfg: Arc::new(Mutex::new(config::Config::default())),
             screen_size: Arc::new(Mutex::new((1920.0, 1080.0))),
             edit_mode: false,
