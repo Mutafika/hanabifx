@@ -10,6 +10,9 @@ use crate::math::{scale, Zoom};
 /// `opacity_3d` の既定 (1.8) で明るさがちょうど 1 になる割り算。
 pub const OPACITY_UNIT: f32 = 1.8;
 
+/// 早回しの倍率を決める時の、 `lifetime` の下限 (秒)。
+const SHORTEST_S: f32 = 0.05;
+
 /// 出した時の設定を、 それが消えるまで持っていく。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
@@ -24,6 +27,14 @@ pub struct Look {
 /// `at` に出す物の大きさ。 [`Look`] と同じく、 消えるまで持っていく。
 pub fn zoom(at: (f32, f32), params: &FxParams) -> Zoom {
     Zoom::new(at, params.size_3d)
+}
+
+/// 設定の `lifetime` が、 見た目を作り込んだ長さより短ければ、 動き全体を早回しして収める
+/// (形も大きさも変わらず、 速さだけが上がる)。 返すのは、 作り込んだ長さに直した設定と、
+/// 時間の進む倍率。 長い方へは延ばさず、 余韻だけが伸びる。
+pub fn paced(params: &FxParams) -> (FxParams, f32) {
+    let lifetime = params.lifetime.max(params.material.full_s());
+    (FxParams { lifetime, ..*params }, lifetime / params.lifetime.max(SHORTEST_S))
 }
 
 impl Look {

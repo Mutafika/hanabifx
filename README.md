@@ -56,7 +56,7 @@ count = 12
 speed = 350.0
 spread = 360.0
 gravity = 900.0
-lifetime = 0.8
+lifetime = 0.4        # 秒。 3D は、 短くするほど全体が早回しになる
 radius = 6.0
 twinkle = false
 shape = "default"     # default / disc / square / ring / triangle / star / heart / typed
@@ -69,13 +69,17 @@ palette = "default"   # default / mono / pastel / neon / rainbow
 # 既定: count 20、 speed 500、 radius 8、 twinkle true
 
 [key]     # キー入力
-# 既定: 3D の Bubble が浮かんで消える
-count = 10
+# 既定: 3D の Spark が小さく走る
+count = 4
 render_mode = "effects3-d"   # particles2-d / effects3-d
-material = "bubble"          # hanabi / boom / spark / murakumo のマテリアル名
-size_3d = 1.0                # 3D 全体の大きさ (0.3〜3.0)
+material = "spark"           # 下の一覧から
+size_3d = 0.5                # 3D 全体の大きさ (0.3〜3.0)
 # shape = "typed"            # 2D で押した文字を散らす (打鍵内容が画面に映る)
 ```
+
+3D の見た目は、 音ゲーの打鍵の光のように、 叩いた瞬間に出て次の一打までに消える。 選んだ直後の
+`lifetime` は 0.25〜0.5 秒。 短くすると形と大きさはそのままで全体が早回しになり、 元の長さより
+長くすると余韻だけが伸びる。
 
 `material = "bubble"` はシャボン玉。 続けて吹き出され、 揺れながら昇り、 膜が薄くなって
 割れる。 `count` は個数、 `gravity` は昇る速さ (負で上)、 `opacity_3d` は濃さ、 `palette` を
@@ -95,15 +99,9 @@ default 以外にすると膜に色が乗る。
 周りは光らせない。 `speed` が火の玉の大きさと破片の勢い、 `count` が破片の数、 `spread` を狭めると破片が上へ飛ぶ。
 `material = "water"` は水しぶき。 王冠の形に跳ね、 糸が千切れて玉になり、 真ん中から水柱が上がって
 波紋が広がる。 `speed` が高さ、 `spread` が横への広がり、 `count` がしぶきの数。
-`material = "tornado"` は竜巻。 押した所から渦が立ち上がり、 うねりながら回って、 足元から離れて消える。
-巻き上げられた木切れや葉は、 渦がほどけると放り出されて落ちる。 `speed` が回る速さ、 `spread` が太さ、
-`count` が破片の数、 `lifetime` が消えるまでの長さ。
-
 `material = "fire"` は炎。 押した所から何本かの舌が燃え上がり、 揺れて千切れ、 根元から消える。
 `material = "aura"` は押した所を囲む輪から立ち上る気。 どちらも `speed` が高さ、 `spread` が太さ、
 `count` が火の粉の数。 周りは光らせない。
-`material = "smoke"` は細く立ち上って太くなり、 ほどけて消える煙。 `material = "cloud"` は底が平らで
-上がもこもこした雲が湧く。 `speed` が昇る速さと大きさ、 `lifetime` が消えるまでの長さ。
 `material = "blood"` は血しぶき。 叩きつけた染みから筋と粒が飛び散り、 下へ垂れる。 `speed` が
 飛び散る広さ、 `count` が粒の数。
 
@@ -111,9 +109,9 @@ default 以外にすると膜に色が乗る。
 
 | 出方 | `material` |
 |---|---|
-| 飛び散る | `glass` (破片)・`metal` (ナット)・`ice` (氷の塊)・`rock` (岩)・`lava` (溶岩)・`skin` (ハート) |
-| 地面から生える | `crystal` (結晶)・`field` (岩の柱) |
-| その場に出る | `portal` (渦)・`summon` (魔法陣)・`grid` (光る床)・`shield` (半球のバリア)・`hologram` (立方体)・`aurora` (幕)・`dissolve` (燃える紙)・`slash` (斬撃)・`neon` (広がる輪) |
+| 飛び散る | `glass` (破片)・`ice` (氷の塊) |
+| 地面から生える | `crystal` (結晶) |
+| その場で光る | `neon` (広がる輪)・`slash` (斬撃)・`summon` (魔法陣)・`shield` (半球のバリア)・`grid` (光る床) |
 
 `size_3d` は、 どの見た目でも全体の大きさ。 出した所を中心に、 広がりも太さもまとめて変わる
 (設定パネルでは Size。 2D の粒の大きさは `radius`)。
@@ -123,6 +121,7 @@ default 以外にすると膜に色が乗る。
 にじみは `glow_3d` (0 = なし、 既定 1。 爆発には効かない)、 全体の明るさは `opacity_3d`。 設定パネルでは
 White / Glow / Opacity。
 昔の `material_index = <番号>` もそのまま読める (次に保存した時に名前へ書き換わる)。
+なくした見た目 (`smoke`・`cloud`・`tornado` など) が書かれていたら、 `spark` に置き換える。
 
 トリガごとの完全な FxParams は [`src/config.rs`](./src/config.rs) を参照。
 

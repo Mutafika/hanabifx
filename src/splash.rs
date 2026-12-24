@@ -8,7 +8,7 @@
 use murakumo::{Drop, Ripple};
 
 use crate::config::FxParams;
-use crate::look::{zoom, OPACITY_UNIT};
+use crate::look::{paced, zoom, OPACITY_UNIT};
 use crate::math::{add, length, on_floor, scale, smoothstep, sub, ToWorld, Vec3, Zoom, TILT};
 use crate::palette::ink;
 use crate::rng::Rng;
@@ -94,6 +94,8 @@ struct Strand {
     nodes: Vec<Node>,
     gravity: f32,
     age: f32,
+    /// 時間の進む倍率。
+    pace: f32,
     life: f32,
     tint: Vec3,
     opacity: f32,
@@ -108,6 +110,8 @@ struct Ring {
     wave_px: f32,
     strength: f32,
     age: f32,
+    /// 時間の進む倍率。
+    pace: f32,
     life: f32,
 }
 
@@ -115,7 +119,7 @@ impl Strand {
     /// 進めて、 水面に落ちた節を外す。 落ちた所 (と粒の太さ) を `landed` に積む。
     fn tick(&mut self, dt: f32, landed: &mut Vec<(Vec3, f32)>) {
         let before = self.age;
-        self.age += dt;
+        self.age += dt * self.pace;
         for n in &mut self.nodes {
             let moving = (self.age - n.delay).max(0.0) - (before - n.delay).max(0.0);
             n.vel = scale(n.vel, (-DRAG * moving).exp());
@@ -195,6 +199,7 @@ pub struct SplashState {
 struct Source<'a> {
     foot: Zoom,
     params: &'a FxParams,
+    pace: f32,
     tint: Vec3,
     /// 粒の大きさの倍率。
     size: f32,
@@ -214,6 +219,7 @@ impl Source<'_> {
             nodes,
             gravity: self.params.gravity,
             age: 0.0,
+            pace: self.pace,
             life: self.params.lifetime * 1.5,
             tint: self.tint,
             bind_s,
@@ -226,9 +232,10 @@ impl SplashState {
     /// `(x, y)` で水を跳ねさせる。 `speed` は高さ、 `spread` は横への広がり、 `count` は
     /// 王冠の角としぶきの数、 `gravity` は落ちる速さ。
     pub fn launch(&mut self, x: f32, y: f32, params: &FxParams) {
+        let (params, pace) = &paced(params);
         let tint = ink(params.palette, &mut self.rng).unwrap_or(WATER);
         let size = (params.speed / BASE_SPEED).max(0.0).sqrt();
-        let source = Source { foot: zoom((x, y), params), params, tint, size };
+        let source = Source { foot: zoom((x, y), params), params, pace: *pace, tint, size };
         self.crown(&source);
         self.spray(&source);
         self.column(&source);
@@ -240,6 +247,7 @@ impl SplashState {
                 wave_px: RING_WAVE_PX * size,
                 strength,
                 age: -at * params.lifetime.min(1.0),
+                pace: *pace,
                 life: RING_S,
             });
         }
@@ -343,6 +351,7 @@ impl SplashState {
                         wave_px: RING_WAVE_PX * 0.45,
                         strength: PLIP,
                         age: 0.0,
+                        pace: s.pace,
                         life: RING_S * 0.5,
                     });
                 }
@@ -350,7 +359,7 @@ impl SplashState {
             s.alive()
         });
         rings.retain_mut(|r| {
-            r.age += dt;
+            r.age += dt * r.pace;
             r.age < r.life
         });
         self.enforce_caps();
@@ -406,9 +415,7 @@ mod tests {
     const TO: ToWorld = ToWorld { center: (0.0, 0.0), per_px: 1.0 };
 
     fn params() -> FxParams {
-        let mut p = FxParams { count: 12, spread: 360.0, ..FxParams::default() };
-        FxMaterial::WATER.apply_motion(&mut p);
-        p
+        FxMaterial::WATER.natural()
     }
 
     fn after(p: &FxParams, seconds: f32) -> SplashState {

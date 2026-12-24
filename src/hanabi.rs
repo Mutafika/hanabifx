@@ -10,7 +10,7 @@ mod style;
 use murakumo::Emitter;
 
 use crate::config::{FxPalette, FxParams};
-use crate::look::{zoom, Look};
+use crate::look::{paced, zoom, Look};
 use crate::math::{add, hash, length, mix, scale, smoothstep, ToWorld, Vec3, Zoom};
 use crate::palette::{linear, pick_color, vivid};
 use crate::rng::Rng;
@@ -77,6 +77,8 @@ struct Shell {
     rise_px: f32,
     rise_s: f32,
     age: f32,
+    /// 時間の進む倍率。
+    pace: f32,
     opened: bool,
     params: FxParams,
     zoom: Zoom,
@@ -123,6 +125,8 @@ struct Star {
     drag: f32,
     gravity: f32,
     age: f32,
+    /// 時間の進む倍率。
+    pace: f32,
     life: f32,
     width_px: f32,
     /// 前半と後半の色と、 変わり始める時刻 (秒)。
@@ -245,7 +249,8 @@ pub struct HanabiState {
 impl HanabiState {
     /// `(x, y)` から 1 発上げる。 上に余裕が無ければその場で開く。
     pub fn launch(&mut self, x: f32, y: f32, params: &FxParams) {
-        let zoom = zoom((x, y), params);
+        let (params, pace) = paced(params);
+        let zoom = zoom((x, y), &params);
         // 大きい玉ほど高く昇り、 上端からも離して開く。
         let room = (y / zoom.size - TOP_MARGIN_PX).clamp(0.0, RISE_PX);
         let rise_px = if room < MIN_RISE_PX { 0.0 } else { room };
@@ -256,7 +261,8 @@ impl HanabiState {
             rise_s: RISE_S * (rise_px / RISE_PX).sqrt(),
             age: 0.0,
             opened: false,
-            params: *params,
+            pace,
+            params,
             zoom,
             style: &STYLES[self.fired % STYLES.len()],
             serial: self.fired,
@@ -274,7 +280,7 @@ impl HanabiState {
         let mut blooms = Vec::new();
         self.stars.retain_mut(|star| {
             let was_burning = star.burning();
-            star.age += dt;
+            star.age += dt * star.pace;
             if was_burning && !star.burning() && star.blooms_again {
                 blooms.push(star.clone());
             }
@@ -286,7 +292,7 @@ impl HanabiState {
 
         let mut shells = std::mem::take(&mut self.shells);
         for shell in &mut shells {
-            shell.age += dt;
+            shell.age += dt * shell.pace;
             if !shell.opened && shell.age >= shell.rise_s {
                 self.open(shell);
             }
@@ -338,6 +344,7 @@ impl HanabiState {
                     drag: style.drag,
                     gravity: p.gravity * style.gravity,
                     age: late,
+                    pace: shell.pace,
                     life,
                     width_px: style.width_px,
                     colors,
@@ -382,6 +389,7 @@ impl HanabiState {
                 drag: FLORET.drag,
                 gravity: parent.gravity,
                 age: parent.age - parent.life,
+                pace: parent.pace,
                 life,
                 width_px: FLORET.width_px,
                 colors: [color; 2],
@@ -567,6 +575,7 @@ mod tests {
             drag: 2.0,
             gravity: 200.0,
             age: 0.0,
+            pace: 1.0,
             life: 2.0,
             width_px: 1.0,
             colors: [GOLD; 2],

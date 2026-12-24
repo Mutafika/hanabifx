@@ -40,8 +40,6 @@ mod shape;
 mod splash;
 mod status_menu;
 mod thunder;
-mod tornado;
-mod vapor;
 
 use std::sync::{Arc, Mutex};
 

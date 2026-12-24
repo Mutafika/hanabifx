@@ -8,7 +8,7 @@
 use murakumo::{Blast, Emitter};
 
 use crate::config::FxParams;
-use crate::look::{zoom, Look};
+use crate::look::{paced, zoom, Look};
 use crate::math::{add, length, mix, scale, smoothstep, ToWorld, Vec3, Zoom};
 use crate::palette::ink;
 use crate::rng::Rng;
@@ -85,6 +85,8 @@ struct Explosion {
     look: Look,
     zoom: Zoom,
     age: f32,
+    /// 時間の進む倍率。
+    pace: f32,
     life: f32,
 }
 
@@ -164,6 +166,7 @@ impl ExplosionState {
     /// `(x, y)` で 1 つ爆発させる。 `speed` は大きさと破片の勢い、 `count` は破片の数、
     /// `spread` は破片の飛ぶ範囲、 `lifetime` は煙が消えるまでの長さ。
     pub fn launch(&mut self, x: f32, y: f32, params: &FxParams) {
+        let (params, pace) = &paced(params);
         let r = &mut self.rng;
         let radius_px = params.speed * SIZE_S;
         let mut puffs = Vec::with_capacity(SIDE_PUFFS + 1);
@@ -212,6 +215,7 @@ impl ExplosionState {
             look: Look { glow: 0.0, ..Look::of(params) },
             zoom: zoom((x, y), params),
             age: 0.0,
+            pace: *pace,
             life: params.lifetime,
         });
         let over = self.explosions.len().saturating_sub(MAX_EXPLOSIONS);
@@ -220,7 +224,7 @@ impl ExplosionState {
 
     pub fn tick(&mut self, dt: f32) {
         self.explosions.retain_mut(|e| {
-            e.age += dt;
+            e.age += dt * e.pace;
             e.alive()
         });
     }
@@ -252,9 +256,7 @@ mod tests {
     const TO: ToWorld = ToWorld { center: (0.0, 0.0), per_px: 1.0 };
 
     fn params() -> FxParams {
-        let mut p = FxParams { count: 12, spread: 360.0, ..FxParams::default() };
-        FxMaterial::Boom.apply_motion(&mut p);
-        p
+        FxMaterial::Boom.natural()
     }
 
     fn after(p: &FxParams, seconds: f32) -> (Vec<Blast>, Vec<Emitter>, ExplosionState) {
@@ -268,6 +270,16 @@ mod tests {
 
     fn body(blasts: &[Blast]) -> Blast {
         *blasts.iter().max_by(|a, b| a.radius.total_cmp(&b.radius)).expect("本体")
+    }
+
+    #[test]
+    fn 早回ししても_同じ所まで進めば同じ絵になる() {
+        let at = |lifetime: f32| after(&FxParams { lifetime, ..params() }, lifetime * 0.3);
+        let (quick, natural) = (at(0.3), at(FxMaterial::Boom.full_s()));
+        assert_eq!((quick.0.len(), quick.1.len()), (natural.0.len(), natural.1.len()));
+        for (a, b) in quick.0.iter().zip(&natural.0) {
+            assert!((a.radius - b.radius).abs() < 0.1 && (a.center[1] - b.center[1]).abs() < 0.1, "{a:?} / {b:?}");
+        }
     }
 
     #[test]

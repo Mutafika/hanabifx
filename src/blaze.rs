@@ -9,7 +9,7 @@ use std::f32::consts::TAU;
 use murakumo::{Emitter, Flame};
 
 use crate::config::FxParams;
-use crate::look::{zoom, Look};
+use crate::look::{paced, zoom, Look};
 use crate::material::FxMaterial;
 use crate::math::{mix, scale, smoothstep, ToWorld, Vec3, Zoom, TILT};
 use crate::palette::{hsv, ink, linear};
@@ -106,6 +106,8 @@ struct Blaze {
     zoom: Zoom,
     seed: f32,
     age: f32,
+    /// 時間の進む倍率。
+    pace: f32,
     life: f32,
 }
 
@@ -176,6 +178,7 @@ impl BlazeState {
     /// `(x, y)` で燃え上がらせる。 `speed` は高さ、 `spread` は太さ、 `count` は火の粉の数、
     /// `gravity` は火の粉の落ち方 (負なら舞い上がる)、 `lifetime` は消えるまでの長さ。
     pub fn launch(&mut self, x: f32, y: f32, params: &FxParams) {
+        let (params, pace) = &paced(params);
         let recipe = if params.material == FxMaterial::AURA { &AURA } else { &FIRE };
         let r = &mut self.rng;
         let height_px = params.speed * recipe.height_s;
@@ -215,6 +218,7 @@ impl BlazeState {
             zoom: zoom((x, y), params),
             seed: r.range(0.0, SEED_MAX),
             age: 0.0,
+            pace: *pace,
             life: params.lifetime,
         });
         let over = self.blazes.len().saturating_sub(MAX_BLAZES);
@@ -223,7 +227,7 @@ impl BlazeState {
 
     pub fn tick(&mut self, dt: f32) {
         self.blazes.retain_mut(|b| {
-            b.age += dt;
+            b.age += dt * b.pace;
             b.alive()
         });
     }
@@ -254,12 +258,6 @@ mod tests {
 
     const TO: ToWorld = ToWorld { center: (0.0, 0.0), per_px: 1.0 };
 
-    fn params(material: FxMaterial) -> FxParams {
-        let mut p = FxParams { material, count: 12, spread: 360.0, ..FxParams::default() };
-        material.apply_motion(&mut p);
-        p
-    }
-
     fn after(p: &FxParams, seconds: f32) -> (Vec<Flame>, Vec<Emitter>, BlazeState) {
         let mut s = BlazeState::default();
         s.launch(300.0, 400.0, p);
@@ -272,7 +270,7 @@ mod tests {
     #[test]
     fn 燃え上がり_根元から消える() {
         for (material, recipe) in [(FxMaterial::FIRE, &FIRE), (FxMaterial::AURA, &AURA)] {
-            let p = params(material);
+            let p = material.natural();
             let at = |u: f32| after(&p, p.lifetime * u).0;
             let (start, full, late) = (at(0.01), at(0.4), at(0.95));
             for flames in [&start, &full, &late] {
@@ -292,7 +290,7 @@ mod tests {
 
     #[test]
     fn 炎は押した所から_オーラは押した所を囲んで立つ() {
-        let (fire, aura) = (tallest(&params(FxMaterial::FIRE)), tallest(&params(FxMaterial::AURA)));
+        let (fire, aura) = (tallest(&FxMaterial::FIRE.natural()), tallest(&FxMaterial::AURA.natural()));
         assert!((fire.base[1] + 400.0).abs() < 1.0 && fire.hollow == 0.0, "{:?}", fire.base);
         assert!(aura.base[1] < -400.0 && aura.base[1] + aura.height > -400.0 && aura.hollow == 1.0);
     }
@@ -300,7 +298,7 @@ mod tests {
     #[test]
     fn 設定が効く() {
         let made = |p: FxParams| tallest(&p);
-        let base = params(FxMaterial::FIRE);
+        let base = FxMaterial::FIRE.natural();
         assert!(made(FxParams { speed: base.speed * 2.0, ..base }).height > made(base).height * 1.9);
         assert!(made(FxParams { spread: 90.0, ..base }).radius < made(base).radius * 0.6);
         assert_ne!(made(FxParams { hue_3d: 0.6, ..base }).cool, made(base).cool);
@@ -311,7 +309,7 @@ mod tests {
 
     #[test]
     fn 周りは光らない() {
-        let (.., s) = after(&FxParams { glow_3d: 3.0, ..params(FxMaterial::AURA) }, 0.2);
+        let (.., s) = after(&FxParams { glow_3d: 3.0, ..FxMaterial::AURA.natural() }, 0.2);
         assert!(s.looks().all(|l| l.glow == 0.0));
     }
 
@@ -319,7 +317,7 @@ mod tests {
     fn 連打しても数は上限で止まる() {
         let mut s = BlazeState::default();
         for _ in 0..40 {
-            s.launch(100.0, 300.0, &params(FxMaterial::FIRE));
+            s.launch(100.0, 300.0, &FxMaterial::FIRE.natural());
         }
         assert_eq!(s.blazes.len(), MAX_BLAZES);
     }

@@ -9,7 +9,7 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 use murakumo::Drop;
 
 use crate::config::FxParams;
-use crate::look::{zoom, OPACITY_UNIT};
+use crate::look::{paced, zoom, OPACITY_UNIT};
 use crate::math::{add, scale, smoothstep, ToWorld, Vec3, Zoom};
 use crate::palette::{hsv, ink, linear};
 use crate::rng::Rng;
@@ -87,6 +87,8 @@ struct Splat {
     opacity: f32,
     zoom: Zoom,
     age: f32,
+    /// 時間の進む倍率。
+    pace: f32,
     life: f32,
 }
 
@@ -134,6 +136,7 @@ impl BloodState {
     /// `(x, y)` で飛び散らせる。 `speed` は届く長さ、 `spread` は飛び散る範囲 (上を中心に)、
     /// `count` は筋と粒の数、 `gravity` は垂れる長さと落ちる速さ、 `lifetime` は消えるまで。
     pub fn launch(&mut self, x: f32, y: f32, params: &FxParams) {
+        let (params, pace) = &paced(params);
         let r = &mut self.rng;
         let reach = params.speed * REACH_S;
         let half = (params.spread.clamp(0.0, 360.0) * 0.5).to_radians();
@@ -207,6 +210,7 @@ impl BloodState {
             opacity: (params.opacity_3d / OPACITY_UNIT).clamp(0.0, 1.0),
             zoom: zoom((x, y), params),
             age: 0.0,
+            pace: *pace,
             life: params.lifetime,
         });
         let over = self.splats.len().saturating_sub(MAX_SPLATS);
@@ -215,7 +219,7 @@ impl BloodState {
 
     pub fn tick(&mut self, dt: f32) {
         self.splats.retain_mut(|s| {
-            s.age += dt;
+            s.age += dt * s.pace;
             s.age < s.life
         });
     }
@@ -247,9 +251,7 @@ mod tests {
     const AT: Vec3 = [300.0, -300.0, 0.0];
 
     fn params() -> FxParams {
-        let mut p = FxParams { material: FxMaterial::BLOOD, count: 12, spread: 360.0, ..FxParams::default() };
-        FxMaterial::BLOOD.apply_motion(&mut p);
-        p
+        FxMaterial::BLOOD.natural()
     }
 
     fn after(p: &FxParams, seconds: f32) -> Vec<Drop> {

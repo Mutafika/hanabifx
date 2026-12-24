@@ -46,12 +46,12 @@ pub struct FxParams {
     pub render_mode: FxRenderMode,
     /// 3D のみ: 見た目の名前 ("hanabi" / "bubble" / "boom" …)。 昔の
     /// `material_index = <番号>` も読む (matcha の設定もこの形)。
-    #[serde(default = "default_material", alias = "material_index")]
+    #[serde(default, alias = "material_index")]
     pub material: FxMaterial,
     /// 3D のみ: 全体の大きさ (1 = 等倍)。 出した所を中心に、 広がりも太さもまとめて変わる。
     #[serde(default = "default_size_3d")]
     pub size_3d: f32,
-    /// 3D のみ: burst の alpha 倍率 (0.1..=3.0)。 Bubble / Cloud のような
+    /// 3D のみ: burst の alpha 倍率 (0.1..=3.0)。 Bubble / Glass のような
     /// 半透明マテリアルを背景に負けないよう持ち上げる用。
     #[serde(default = "default_opacity_3d")]
     pub opacity_3d: f32,
@@ -79,14 +79,12 @@ fn default_spread() -> f32 {
 fn default_gravity() -> f32 {
     900.0
 }
+/// 次の一打までに消える短さ。
 fn default_lifetime() -> f32 {
-    0.8
+    0.4
 }
 fn default_radius() -> f32 {
     6.0
-}
-fn default_material() -> FxMaterial {
-    FxMaterial::LIGHTNING
 }
 fn default_size_3d() -> f32 {
     1.0
@@ -117,7 +115,7 @@ impl Default for FxParams {
             shape: FxShape::default(),
             palette: FxPalette::default(),
             render_mode: FxRenderMode::default(),
-            material: default_material(),
+            material: FxMaterial::default(),
             size_3d: default_size_3d(),
             opacity_3d: default_opacity_3d(),
             hue_3d: default_hue_3d(),
@@ -205,19 +203,16 @@ fn default_double_params() -> FxParams {
     }
 }
 
-/// Key 用デフォルト: 3D の Bubble。 押した文字を画面に出す Typed は
+/// Key 用デフォルト: 3D の Spark を小さめに。 押した文字を画面に出す Typed は
 /// 打鍵内容 (パスワード等) が映り得るので既定にはせず、 ユーザが選んだ時だけ。
-/// motion は Bubble に合った値に揃える。
 fn default_key_params() -> FxParams {
     let mut p = FxParams {
-        count: 10,
-        spread: 60.0,
-        radius: 7.0,
+        count: 4,
+        size_3d: 0.5,
         render_mode: FxRenderMode::Effects3D,
-        material: FxMaterial::BUBBLE,
         ..FxParams::default()
     };
-    FxMaterial::BUBBLE.apply_motion(&mut p);
+    p.material.apply_motion(&mut p);
     p
 }
 
@@ -239,7 +234,7 @@ impl Config {
     pub fn load_or_create() -> Self {
         let path = Self::config_path();
         match std::fs::read_to_string(&path) {
-            Ok(s) => match toml::from_str::<Config>(&s) {
+            Ok(s) => match Self::parse(&s) {
                 Ok(cfg) => cfg,
                 Err(e) => {
                     eprintln!("[hanabifx] config parse error ({path:?}): {e} — using defaults");
@@ -257,6 +252,21 @@ impl Config {
                 cfg
             }
         }
+    }
+
+    /// なくした見た目が書かれていたら、 代わりの見た目に合った動きも当てる (元の動きは
+    /// 見た目に合わせた長さなので、 残すと間延びする)。
+    fn parse(s: &str) -> Result<Self, toml::de::Error> {
+        let mut cfg: Config = toml::from_str(s)?;
+        let raw: toml::Table = toml::from_str(s)?;
+        let Config { mouse, right, double, key, .. } = &mut cfg;
+        for (name, params) in [("mouse", mouse), ("right", right), ("double", double), ("key", key)] {
+            let written = raw.get(name).and_then(|t| t.get("material").or_else(|| t.get("material_index")));
+            if written.is_some_and(|m| FxMaterial::from_toml(m).is_none()) {
+                params.material.apply_motion(params);
+            }
+        }
+        Ok(cfg)
     }
 
     fn config_path() -> PathBuf {
@@ -360,16 +370,28 @@ mod tests {
     }
 
     #[test]
-    fn 既定はマウス系が_2d_キーが_3d_bubble() {
+    fn 既定はマウス系が_2d_キーが_3d_spark() {
         let cfg = Config::default();
         for p in [cfg.mouse, cfg.right, cfg.double] {
             assert_eq!(p.render_mode, FxRenderMode::Particles2D);
         }
         assert_eq!(cfg.key.render_mode, FxRenderMode::Effects3D);
-        assert_eq!(cfg.key.material, FxMaterial::BUBBLE);
-        let mut bubble = cfg.key;
-        FxMaterial::BUBBLE.apply_motion(&mut bubble);
-        assert_eq!(cfg.key, bubble, "motion は Bubble の値");
+        assert_eq!(cfg.key.material, FxMaterial::Spark);
+        let mut spark = cfg.key;
+        FxMaterial::Spark.apply_motion(&mut spark);
+        assert_eq!(cfg.key, spark, "motion は Spark の値");
+    }
+
+    #[test]
+    fn なくした見た目は_代わりの見た目と動きになる() {
+        // なくした見た目で書き出された設定。
+        let cfg = Config::parse("[key]\nmaterial = \"cloud\"\nspeed = 150.0\ngravity = -120.0\nlifetime = 2.0\ncount = 10").expect("parse");
+        let mut expected = FxParams { count: 10, ..cfg.key };
+        FxMaterial::default().apply_motion(&mut expected);
+        assert_eq!(cfg.key, expected);
+        // 今もある見た目の動きは、 書かれたまま。
+        let kept = Config::parse("[mouse]\nmaterial = \"boom\"\nlifetime = 2.0").expect("parse").mouse;
+        assert_eq!((kept.material, kept.lifetime), (FxMaterial::Boom, 2.0));
     }
 
     #[test]

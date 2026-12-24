@@ -144,7 +144,7 @@ const PARAM_SPECS: [ParamSpec; 6] = [
     ParamSpec { label: "Speed", field: "speed", min: 50.0, max: 800.0, step: 25.0, decimals: 1 },
     ParamSpec { label: "Spread", field: "spread", min: 0.0, max: 360.0, step: 15.0, decimals: 1 },
     ParamSpec { label: "Gravity", field: "gravity", min: -500.0, max: 1500.0, step: 50.0, decimals: 1 },
-    ParamSpec { label: "Lifetime", field: "lifetime", min: 0.2, max: 3.0, step: 0.1, decimals: 1 },
+    ParamSpec { label: "Lifetime", field: "lifetime", min: 0.1, max: 2.0, step: 0.05, decimals: 2 },
     ParamSpec { label: "Radius", field: "radius", min: 2.0, max: 18.0, step: 0.5, decimals: 1 },
 ];
 
@@ -362,7 +362,7 @@ fn pill_row(pills: impl Iterator<Item = Element>) -> Element {
     div().flex_row().gap(PILL_GAP).children(pills.collect::<Vec<_>>())
 }
 
-/// 3D の見た目 (花火 + murakumo 全部 + Boom) を MATERIAL_COLS 列の格子で。
+/// 選べる 3D の見た目を MATERIAL_COLS 列の格子で。
 fn material_grid(current: FxMaterial, slug: &str) -> Element {
     let pill_w = (RIGHT_W - PILL_GAP * (MATERIAL_COLS - 1) as f32) / MATERIAL_COLS as f32;
     let materials: Vec<FxMaterial> = FxMaterial::all().collect();
@@ -756,10 +756,10 @@ mod tests {
     fn id_の_trigger_が対象で_active_タブではない() {
         // タブは Mouse のまま key の行を叩く id を渡す → key 側が動く。
         let mut c = cfg();
-        let mouse_before = c.mouse;
+        let (mouse_before, key_before) = (c.mouse, c.key);
         let _ = handle_click("p-key-radius-inc", &mut c, Trigger::Mouse);
         assert_eq!(c.mouse, mouse_before);
-        assert_eq!(c.key.radius, 7.5);
+        assert_eq!(c.key.radius, key_before.radius + 0.5);
     }
 
     #[test]
@@ -831,8 +831,8 @@ mod tests {
     fn material_は全部選べて動きも揃う() {
         for m in FxMaterial::all() {
             let mut c = cfg();
-            // 既定 (Lightning) を押しても変わらないので、 別の物から始める。
-            c.mouse.material = if m == FxMaterial::BUBBLE { FxMaterial::Boom } else { FxMaterial::BUBBLE };
+            // 今と同じ物を押しても変わらないので、 別の物から始める。
+            c.mouse.material = if m == FxMaterial::Boom { FxMaterial::Spark } else { FxMaterial::Boom };
             let _ = handle_click(&format!("p-mouse-material-{}", m.slug()), &mut c, Trigger::Mouse);
             assert_eq!(c.mouse.material, m);
             let mut expected = c.mouse;
@@ -844,10 +844,10 @@ mod tests {
     #[test]
     fn 同じ_material_を押し直しても手で詰めた_motion_は残す() {
         let mut c = cfg();
-        let _ = handle_click("p-mouse-material-bubble", &mut c, Trigger::Mouse);
+        let _ = handle_click("p-mouse-material-boom", &mut c, Trigger::Mouse);
         let _ = handle_click("p-mouse-speed-inc", &mut c, Trigger::Mouse);
         let tuned = c.mouse.speed;
-        let _ = handle_click("p-mouse-material-bubble", &mut c, Trigger::Mouse);
+        let _ = handle_click("p-mouse-material-boom", &mut c, Trigger::Mouse);
         assert_eq!(c.mouse.speed, tuned);
     }
 
@@ -936,7 +936,7 @@ mod tests {
         assert_eq!(rows(FxMaterial::LIGHTNING), [true; 5]);
         assert_eq!(rows(FxMaterial::Spark), [true; 5]);
         assert_eq!(rows(FxMaterial::Boom), [true, true, false, false, true]);
-        assert_eq!(rows(FxMaterial::BUBBLE), [true, true, false, false, false]);
+        assert_eq!(rows(FxMaterial::WATER), [true, true, false, false, false]);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! マテリアルを貼る形。 どれも原点を中心に半径 1 くらいで、 生える物 (`Gem`・`Pillar`) だけ
+//! マテリアルを貼る形。 どれも原点を中心に半径 1 くらいで、 生える物 (`Gem`) だけ
 //! 根元が原点。
 
 use seimei::math::Vec3D;
@@ -14,20 +14,10 @@ pub enum Shape {
     Gem(u8),
     /// 氷のかけら。
     Chunk(u8),
-    /// 岩。
-    Boulder(u8),
-    /// 地面から突き出る岩の柱。
-    Pillar(u8),
-    /// 六角ナット。
-    Nut,
-    Heart,
     /// 地面に伏せた半球。
     Dome,
-    Cube,
     /// こちらを向いた正方形の板。
     Card,
-    /// 揺れる幕。
-    Curtain,
 }
 
 /// 同じ種類の中の形違いの数。
@@ -38,8 +28,8 @@ type Triangle = [Vec3; 3];
 impl Shape {
     pub fn all() -> impl Iterator<Item = Shape> {
         use Shape::*;
-        let varied = [Shard as fn(u8) -> Shape, Gem, Chunk, Boulder, Pillar];
-        let plain = [Nut, Heart, Dome, Cube, Card, Curtain];
+        let varied = [Shard as fn(u8) -> Shape, Gem, Chunk];
+        let plain = [Dome, Card];
         varied.into_iter().flat_map(|of| (0..VARIANTS).map(of)).chain(plain)
     }
 
@@ -55,8 +45,6 @@ impl Shape {
             Shape::Shard(_) => Shape::Shard(v),
             Shape::Gem(_) => Shape::Gem(v),
             Shape::Chunk(_) => Shape::Chunk(v),
-            Shape::Boulder(_) => Shape::Boulder(v),
-            Shape::Pillar(_) => Shape::Pillar(v),
             plain => plain,
         }
     }
@@ -66,23 +54,11 @@ impl Shape {
             Shape::Shard(v) => shard(v.into()),
             Shape::Gem(v) => gem(v.into()),
             Shape::Chunk(v) => chunk(v.into()),
-            Shape::Boulder(v) => seimei::procedural::rock(1.0, 2, 0.9, 3.7 + 5.3 * f32::from(v)),
-            Shape::Pillar(v) => pillar(v.into()),
-            Shape::Nut => nut(),
-            Shape::Heart => heart(),
             Shape::Dome => two_sided(dome()),
-            Shape::Cube => two_sided(seimei::procedural::cube(2.0)),
             Shape::Card => sheet(1, 1, |u, v| [2.0 * u - 1.0, 1.0 - 2.0 * v, 0.0]),
-            Shape::Curtain => sheet(CURTAIN_FOLDS * 12, 6, |u, v| {
-                let sway = (u * std::f32::consts::TAU * CURTAIN_FOLDS as f32 * 0.5).sin();
-                // 下ほど大きく揺れる。
-                [2.0 * u - 1.0, 0.36 * (1.0 - 2.0 * v) + 0.07 * sway * (0.4 + v), 0.2 * sway]
-            }),
         }
     }
 }
-
-const CURTAIN_FOLDS: u32 = 5;
 
 fn point(p: Vec3) -> Point3 {
     Point3::new_f32(p[0], p[1], p[2])
@@ -203,19 +179,6 @@ fn gem(seed: u32) -> RenderMesh {
     faceted([prism(&foot, &neck), fan(tip, &neck)].concat(), |m| [m[0], 0.0, m[2]])
 }
 
-fn pillar(seed: u32) -> RenderMesh {
-    let layer = |k: u32, y: f32, r: f32| {
-        ring(7, |i, cos, sin| {
-            let r = r * (0.75 + 0.5 * hash(seed * 7 + k, i as u32));
-            [cos * r, y + if k == 0 { 0.0 } else { 0.10 * (hash(seed * 5 + k, i as u32) - 0.5) }, sin * r]
-        })
-    };
-    let layers = [layer(0, 0.0, 0.34), layer(1, 0.35, 0.29), layer(2, 0.7, 0.20), layer(3, 0.92, 0.10)];
-    let mut faces: Vec<_> = layers.windows(2).flat_map(|w| prism(&w[0], &w[1])).collect();
-    faces.extend(fan([0.03, 1.0, 0.0], &layers[3]));
-    faceted(faces, |m| [m[0], 0.02, m[2]])
-}
-
 /// 球面を三角形で覆う。
 fn globe(subdivisions: u32) -> Vec<Triangle> {
     let mesh = seimei::procedural::icosphere(1.0, subdivisions);
@@ -234,64 +197,6 @@ fn chunk(seed: u32) -> RenderMesh {
         [p[0] * r, p[1] * r * 0.8, p[2] * r]
     };
     faceted(globe(0).into_iter().map(|t| t.map(bump)), |m| m)
-}
-
-fn nut() -> RenderMesh {
-    const STEPS: usize = 36;
-    const HOLE: f32 = 0.55;
-    const HALF: f32 = 0.38;
-    // 六角形の縁までの距離。
-    let hex = |cos: f32, sin: f32| {
-        let a = sin.atan2(cos).rem_euclid(std::f32::consts::FRAC_PI_3) - std::f32::consts::FRAC_PI_6;
-        std::f32::consts::FRAC_PI_6.cos() / a.cos()
-    };
-    let outer = |z: f32, k: f32| ring(STEPS, |_, cos, sin| [cos * hex(cos, sin).min(k), sin * hex(cos, sin).min(k), z]);
-    let inner = |z: f32| ring(STEPS, |_, cos, sin| [cos * HOLE, sin * HOLE, z]);
-    // 角は面取りしてあり、 真ん中の帯だけが六角。
-    let bevel = HALF * 0.72;
-    let mut mesh = RenderMesh::new();
-    let caps = [prism(&inner(HALF), &outer(HALF, 0.9)), prism(&inner(-HALF), &outer(-HALF, 0.9))].concat();
-    mesh.merge(&faceted(caps, |m| [0.0, 0.0, m[2]]));
-    let slopes = [prism(&outer(HALF, 0.9), &outer(bevel, 1.0)), prism(&outer(-HALF, 0.9), &outer(-bevel, 1.0))].concat();
-    mesh.merge(&faceted(slopes, |m| [m[0], m[1], 2.0 * m[2]]));
-    mesh.merge(&faceted(prism(&outer(-bevel, 1.0), &outer(bevel, 1.0)), |m| [m[0], m[1], 0.0]));
-    mesh.merge(&faceted(prism(&inner(-HALF), &inner(HALF)), |m| [-m[0], -m[1], 0.0]));
-    mesh
-}
-
-/// `(x² + 9/4 z² + y² - 1)³ = x² y³ + 9/80 z² y³` の表面。
-fn heart() -> RenderMesh {
-    let f = |[x, y, z]: Vec3| {
-        let (x2, z2, y3) = (x * x, z * z, y * y * y);
-        (x2 + 2.25 * z2 + y * y - 1.0).powi(3) - (x2 + 0.1125 * z2) * y3
-    };
-    let surface = |dir: Vec3| {
-        let (mut lo, mut hi) = (0.0, 1.6);
-        for _ in 0..24 {
-            let mid = 0.5 * (lo + hi);
-            if f(scale(dir, mid)) < 0.0 { lo = mid } else { hi = mid }
-        }
-        scale(dir, lo)
-    };
-    let slope = |p: Vec3| {
-        const E: f32 = 2e-2;
-        let along = |axis: usize| {
-            let (mut a, mut b) = (p, p);
-            a[axis] += E;
-            b[axis] -= E;
-            f(a) - f(b)
-        };
-        unit([along(0), along(1), along(2)])
-    };
-    let mut mesh = RenderMesh::new();
-    for t in globe(4) {
-        let [a, b, c] = t.map(|dir| {
-            let p = surface(dir);
-            mesh.add_vertex(Vertex::with_uv(point(p), normal(slope(p)), [0.5, 0.5]))
-        });
-        mesh.add_triangle(a, b, c);
-    }
-    mesh
 }
 
 fn dome() -> RenderMesh {

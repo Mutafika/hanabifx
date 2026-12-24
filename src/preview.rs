@@ -75,7 +75,7 @@ impl PreviewStage {
 fn emit_at(params: &FxParams) -> (f32, f32) {
     match (params.render_mode, params.material) {
         (FxRenderMode::Effects3D, FxMaterial::Murakumo(k)) if is_centered(k) => EMIT_CENTERED_AT,
-        (FxRenderMode::Effects3D, FxMaterial::Spark | FxMaterial::AURA | FxMaterial::CLOUD | FxMaterial::BLOOD) => EMIT_CENTERED_AT,
+        (FxRenderMode::Effects3D, FxMaterial::Spark | FxMaterial::AURA | FxMaterial::BLOOD) => EMIT_CENTERED_AT,
         _ => EMIT_AT,
     }
 }
@@ -183,12 +183,12 @@ mod tests {
         let of = |slug: &str, render_mode| {
             emit_at(&FxParams { render_mode, material: FxMaterial::from_slug(slug).expect(slug), ..params() })
         };
-        for slug in ["portal", "neon", "summon", "spark", "aura", "cloud", "blood"] {
+        for slug in ["grid", "neon", "summon", "spark", "aura", "blood"] {
             assert_eq!(of(slug, FxRenderMode::Effects3D), EMIT_CENTERED_AT, "{slug}");
         }
         for slug in ["glass", "crystal", "shield", "fire", "hanabi"] {
             assert_eq!(of(slug, FxRenderMode::Effects3D), EMIT_AT, "{slug}");
         }
-        assert_eq!(of("portal", FxRenderMode::Particles2D), EMIT_AT, "2D の粒子は見た目によらない");
+        assert_eq!(of("neon", FxRenderMode::Particles2D), EMIT_AT, "2D の粒子は見た目によらない");
     }
 }

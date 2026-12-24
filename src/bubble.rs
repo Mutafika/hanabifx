@@ -7,7 +7,7 @@
 use murakumo::SoapBubble;
 
 use crate::config::{FxPalette, FxParams};
-use crate::look::{zoom, OPACITY_UNIT};
+use crate::look::{paced, zoom, OPACITY_UNIT};
 use crate::math::{ToWorld, Vec3, Zoom};
 use crate::palette::{linear, pick_color};
 use crate::rng::Rng;
@@ -62,6 +62,8 @@ struct Bubble {
     radius_px: f32,
     /// 出てきてからの時間。 負ならまだ吹かれていない。
     age: f32,
+    /// 時間の進む倍率。
+    pace: f32,
     /// 割れるまでの長さ。
     life: f32,
     thickness: f32,
@@ -81,6 +83,7 @@ impl Bubble {
     }
 
     fn tick(&mut self, dt: f32) {
+        let dt = dt * self.pace;
         let before = self.age;
         self.age += dt;
         // 出てくる前と、 割れた後は動かない。
@@ -127,6 +130,7 @@ pub struct BubbleState {
 impl BubbleState {
     /// `(x, y)` から `params.count` 個を続けて吹く。
     pub fn launch(&mut self, x: f32, y: f32, params: &FxParams) {
+        let (params, pace) = &paced(params);
         let count = params.count.max(1) as usize;
         for i in 0..count {
             let r = &mut self.rng;
@@ -142,6 +146,7 @@ impl BubbleState {
                 sway: (r.range(SWAY_RATE.0, SWAY_RATE.1), r.range(0.0, std::f32::consts::TAU)),
                 radius_px,
                 age: -BLOW_S * i as f32 / count as f32,
+                pace: *pace,
                 life: params.lifetime * r.range(LIFE_JITTER.0, LIFE_JITTER.1),
                 thickness: r.range(THICKNESS_JITTER.0, THICKNESS_JITTER.1),
                 tint: tint(params.palette, i, count, r),
@@ -193,9 +198,7 @@ mod tests {
     const TO: ToWorld = ToWorld { center: (0.0, 0.0), per_px: 1.0 };
 
     fn params() -> FxParams {
-        let mut p = FxParams { count: 12, ..FxParams::default() };
-        FxMaterial::BUBBLE.apply_motion(&mut p);
-        p
+        FxMaterial::BUBBLE.natural()
     }
 
     fn blown(p: &FxParams, seconds: f32) -> BubbleState {

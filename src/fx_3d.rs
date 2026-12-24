@@ -21,8 +21,6 @@ use crate::rng::Rng;
 use crate::shape::Shape;
 use crate::splash::SplashState;
 use crate::thunder::ThunderState;
-use crate::tornado::TornadoState;
-use crate::vapor::VaporState;
 use sabitori::Color;
 
 pub struct Fx3DBurst {
@@ -38,6 +36,8 @@ pub struct Fx3DBurst {
     /// away from the camera, reinforcing depth.
     pub vz: f32,
     pub age: f32,
+    /// 時間の進む倍率。
+    pub pace: f32,
     pub lifetime: f32,
     pub gravity: f32,
     /// Index into murakumo's `MATERIAL_NAMES`.
@@ -66,22 +66,23 @@ pub struct Fx3DBurst {
     pub rot_speed: f32,
     /// Alpha multiplier captured at spawn time from `params.opacity_3d`.
     /// Render multiplies this into the per-instance alpha so users can
-    /// dial up translucent materials (Bubble / Cloud / Hologram) until
+    /// dial up translucent materials (Bubble / Glass / Shield) until
     /// they read clearly against the desktop.
     pub opacity: f32,
     pub color: Color,
 }
 
 impl Fx3DBurst {
-    /// Plateau-then-fade alpha curve. Stays fully opaque for the
-    /// first 80% of the lifetime, then linear fades in the last 20%.
-    /// Decoupled from a linear age fade so that under heavy lag, any
-    /// frame that *does* render during the visible window shows the
-    /// burst at full intensity — perceived brightness doesn't
-    /// degrade just because dt was unlucky.
+    /// Plateau-then-fade alpha curve. Flying pieces stay opaque for the
+    /// first 80% of the lifetime; things that stand still flash and
+    /// decay from early on, so a hit reads as a hit and not as an icon
+    /// that sits there. Either way the first frames show the burst at
+    /// full intensity even when dt was unlucky.
     pub fn alpha(&self) -> f32 {
         let t = (self.age / self.lifetime).clamp(0.0, 1.0);
-        if t < 0.80 {
+        if self.rooted {
+            1.0 - smoothstep(DECAY_FROM, 1.0, t)
+        } else if t < 0.80 {
             1.0
         } else {
             ((1.0 - t) / 0.20).max(0.0)
@@ -113,20 +114,12 @@ impl Fx3DBurst {
         self.age < self.lifetime
     }
     pub fn tick(&mut self, dt: f32) {
+        let dt = dt * self.pace;
         self.pos.0 += self.vx * dt;
         self.pos.1 += self.vy * dt;
         self.z += self.vz * dt;
         self.vy += self.gravity * dt;
         self.age += dt;
-    }
-    /// 今のシェーダのパラメータ。 Dissolve だけは、 燃え広がりを寿命に合わせて進める。
-    pub fn params_now(&self) -> Option<[f32; murakumo::PARAMS_PER_MATERIAL]> {
-        let mut params = self.shader_params?;
-        if self.material_index == DISSOLVE {
-            params[DISSOLVE_THRESHOLD] = 0.18 + 0.62 * (self.age / self.lifetime);
-            params[DISSOLVE_AUTO] = 0.0;
-        }
-        Some(params)
     }
     /// Current rotation angle for this burst, in radians. Render
     /// builds the model matrix as `T * R(rot_axis, angle()) * S`.
@@ -139,14 +132,12 @@ impl Fx3DBurst {
 pub struct Fx3DState {
     pub bursts: Vec<Fx3DBurst>,
     // ここから下は、 模様を貼った形ではなく専用の描き方をする物。
+    pub bubbles: BubbleState,
     pub hanabi: HanabiState,
     pub thunder: ThunderState,
     pub explosions: ExplosionState,
-    pub bubbles: BubbleState,
     pub splashes: SplashState,
-    pub tornadoes: TornadoState,
     pub blazes: BlazeState,
-    pub vapors: VaporState,
     pub bloods: BloodState,
     rng: Rng,
 }
@@ -160,11 +151,9 @@ impl Fx3DState {
             FxMaterial::BUBBLE => return self.bubbles.launch(x, y, params),
             FxMaterial::WATER => return self.splashes.launch(x, y, params),
             FxMaterial::LIGHTNING | FxMaterial::Spark => return self.thunder.launch(x, y, params),
-            FxMaterial::TORNADO => return self.tornadoes.launch(x, y, params),
             FxMaterial::FIRE | FxMaterial::AURA => return self.blazes.launch(x, y, params),
-            FxMaterial::SMOKE | FxMaterial::CLOUD => return self.vapors.launch(x, y, params),
             FxMaterial::BLOOD => return self.bloods.launch(x, y, params),
-            FxMaterial::Boom | FxMaterial::EXPLOSION => return self.explosions.launch(x, y, params),
+            FxMaterial::Boom => return self.explosions.launch(x, y, params),
             FxMaterial::Murakumo(k) => k,
         };
         let count = (params.count.max(1) as usize).min(PER_BURST_CAP_3D);
@@ -179,14 +168,12 @@ impl Fx3DState {
             b.tick(dt);
         }
         self.bursts.retain(|b| b.alive());
+        self.bubbles.tick(dt);
         self.hanabi.tick(dt);
         self.thunder.tick(dt);
         self.explosions.tick(dt);
-        self.bubbles.tick(dt);
         self.splashes.tick(dt);
-        self.tornadoes.tick(dt);
         self.blazes.tick(dt);
-        self.vapors.tick(dt);
         self.bloods.tick(dt);
     }
 
@@ -195,8 +182,6 @@ impl Fx3DState {
             && !self.shines()
             && self.bubbles.is_empty()
             && self.splashes.is_empty()
-            && self.tornadoes.is_empty()
-            && self.vapors.is_empty()
             && self.bloods.is_empty()
     }
 
@@ -212,14 +197,12 @@ impl Fx3DState {
 
     pub fn clear(&mut self) {
         self.bursts.clear();
+        self.bubbles.clear();
         self.hanabi.clear();
         self.thunder.clear();
         self.explosions.clear();
-        self.bubbles.clear();
         self.splashes.clear();
-        self.tornadoes.clear();
         self.blazes.clear();
-        self.vapors.clear();
         self.bloods.clear();
     }
 }
@@ -231,23 +214,14 @@ const FIGURE_CAP: usize = 160;
 
 /// 模様を貼った形ではなく、 専用の描き方をするマテリアル。
 #[cfg(test)]
-pub const OWN_DRAWN: [FxMaterial; 10] = [
+pub const OWN_DRAWN: [FxMaterial; 6] = [
     FxMaterial::BUBBLE,
     FxMaterial::WATER,
     FxMaterial::FIRE,
-    FxMaterial::SMOKE,
     FxMaterial::LIGHTNING,
-    FxMaterial::CLOUD,
-    FxMaterial::EXPLOSION,
-    FxMaterial::TORNADO,
     FxMaterial::BLOOD,
     FxMaterial::AURA,
 ];
-
-/// Dissolve の番号と、 どこまで燃えたか・自動で往復するかのパラメータ番号。
-const DISSOLVE: usize = 13;
-const DISSOLVE_THRESHOLD: usize = 0;
-const DISSOLVE_AUTO: usize = 4;
 
 /// 画面の換算: world の 1 = この論理 px。
 pub const WORLD_PX_PER_UNIT: f32 = 30.0;
@@ -255,13 +229,15 @@ pub const WORLD_PX_PER_UNIT: f32 = 30.0;
 /// その場に立つ物が育ち切る長さ (秒) と、 行き過ぎる度合い。
 const GROW_S: f32 = 0.24;
 const OVERSHOOT: f32 = 2.2;
+/// その場に立つ物が薄れ始める所 (寿命に対する比)。
+const DECAY_FROM: f32 = 0.35;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 形のある見た目の代表 (Rock)。
-    const ROCK: FxMaterial = FxMaterial::Murakumo(21);
+    /// 形のある見た目の代表。
+    const ICE: FxMaterial = FxMaterial::ICE;
 
     fn params(material: FxMaterial, count: u32, lifetime: f32) -> FxParams {
         FxParams { material, count, lifetime, ..FxParams::default() }
@@ -271,7 +247,7 @@ mod tests {
     fn burst_は_count_の上限で切られる() {
         let made = |count| {
             let mut s = Fx3DState::default();
-            s.burst(0.0, 0.0, &params(ROCK, count, 1.0));
+            s.burst(0.0, 0.0, &params(ICE, count, 1.0));
             s.bursts.len()
         };
         assert!(made(4) < made(8));
@@ -281,16 +257,47 @@ mod tests {
     #[test]
     fn 寿命が切れたら消える() {
         let mut s = Fx3DState::default();
-        s.burst(0.0, 0.0, &params(ROCK, 4, 0.5));
+        s.burst(0.0, 0.0, &params(ICE, 4, 0.5));
         s.tick(1.0);
         assert!(s.bursts.is_empty());
+    }
+
+    /// 出してから、 余韻まで全部消えるまでの長さ (秒)。
+    fn gone_after(p: &FxParams) -> f32 {
+        const STEP_S: f32 = 1.0 / 240.0;
+        let mut s = Fx3DState::default();
+        s.burst(500.0, 800.0, p);
+        (1..).find(|_| { s.tick(STEP_S); s.is_empty() }).unwrap_or(0) as f32 * STEP_S
+    }
+
+    #[test]
+    fn 選んだ直後の設定では_次の一打の邪魔にならない短さで消える() {
+        for material in FxMaterial::all() {
+            let mut p = params(material, 12, 1.0);
+            material.apply_motion(&mut p);
+            // 花火だけは、 昇ってから開く分だけ長い。
+            let limit = if material == FxMaterial::Hanabi { 0.9 } else { 0.62 };
+            let took = gone_after(&p);
+            assert!(took <= limit, "{}: {took:.2} 秒", material.label());
+        }
+    }
+
+    #[test]
+    fn 短くするとその分だけ早く消え_長くすると伸びる() {
+        for material in FxMaterial::all() {
+            let took = |lifetime| gone_after(&params(material, 12, lifetime));
+            let full = material.full_s();
+            let (short, natural, long) = (took(full * 0.25), took(full), took(full * 2.0));
+            assert!((short / natural - 0.25).abs() < 0.05, "{}: {short:.2} / {natural:.2}", material.label());
+            assert!(long > natural * 1.2 || material == FxMaterial::WATER, "{}: {long:.2} / {natural:.2}", material.label());
+        }
     }
 
     #[test]
     fn 同時に描く数は全体上限で頭打ち() {
         let mut s = Fx3DState::default();
         for _ in 0..40 {
-            s.burst(0.0, 0.0, &params(ROCK, 8, 5.0));
+            s.burst(0.0, 0.0, &params(ICE, 8, 5.0));
         }
         assert_eq!(s.bursts.len(), FIGURE_CAP);
     }

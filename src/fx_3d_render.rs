@@ -12,10 +12,6 @@
 //!   (`bubble.rs`)
 //! - [`LiquidScene`]: murakumo's `LiquidPass` for the splashes
 //!   (`splash.rs`) and, in its thick shading, blood (`blood.rs`)
-//! - [`TornadoScene`]: murakumo's `TwisterPass` for the tornadoes
-//!   (`tornado.rs`)
-//! - [`VaporScene`]: murakumo's `VaporPass` for smoke and clouds
-//!   (`vapor.rs`)
 //!
 //! Each is built lazily on the first frame that needs it, so a 2D-only
 //! setup never touches the GPU here and a fireworks-only setup never
@@ -25,13 +21,12 @@ use std::sync::Arc;
 
 use murakumo::{
     Blast, BlastPass, BoltPass, BoltSegment, Drop, EmberPass, Emitter, Flame, FlamePass, GlowPass, LiquidPass, Ripple, SoapBubble,
-    SoapPass, TwisterPass, Vapor, VaporPass,
+    SoapPass,
 };
 
 use crate::fx_3d::{Fx3DState, WORLD_PX_PER_UNIT};
 use crate::math::ToWorld;
 use crate::shape::Shape;
-use crate::tornado::Storm;
 
 /// Vertical field of view. Must be perspective — the materials compute
 /// `view_dir` per fragment and an orthographic camera breaks the
@@ -90,10 +85,6 @@ pub struct SceneSlot {
     water: Option<LiquidScene>,
     /// 血しぶき。 初めて出す時に作る。
     blood: Option<LiquidScene>,
-    /// 竜巻。 初めて出す時に作る。
-    tornadoes: Option<TornadoScene>,
-    /// 煙と雲。 初めて出す時に作る。
-    vapors: Option<VaporScene>,
 }
 
 impl SceneSlot {
@@ -121,12 +112,6 @@ impl SceneSlot {
         }
         if state.splashes.is_empty() && let Some(w) = self.water.as_mut() {
             w.liquid.release();
-        }
-        if state.tornadoes.is_empty() && let Some(t) = self.tornadoes.as_mut() {
-            t.twisters.release();
-        }
-        if state.vapors.is_empty() && let Some(v) = self.vapors.as_mut() {
-            v.pass.release();
         }
         if state.bloods.is_empty() && let Some(b) = self.blood.as_mut() {
             b.liquid.release();
@@ -165,16 +150,6 @@ impl SceneSlot {
             b.gather(ctx, &view, |to, drops, _| state.bloods.collect(to, drops));
             &*b
         });
-        let vapors = (!state.vapors.is_empty()).then(|| {
-            let v = self.vapors.get_or_insert_with(|| VaporScene::new(device, ctx.surface_format, ctx.depth_format));
-            v.gather(ctx, &view, state);
-            &*v
-        });
-        let tornadoes = (!state.tornadoes.is_empty()).then(|| {
-            let t = self.tornadoes.get_or_insert_with(|| TornadoScene::new(device, ctx.surface_format, ctx.depth_format));
-            t.gather(ctx, &view, state);
-            &*t
-        });
         let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("hanabifx-3d"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -202,17 +177,11 @@ impl SceneSlot {
         if let Some(m) = self.materials.as_mut().filter(|_| !state.bursts.is_empty()) {
             m.render(device, queue, &mut pass, &view, state);
         }
-        if let Some(t) = tornadoes {
-            t.twisters.composite(&mut pass);
-        }
-        if let Some(v) = vapors {
-            v.pass.composite(&mut pass);
+        for w in [blood, water].into_iter().flatten() {
+            w.liquid.composite(&mut pass);
         }
         if let Some(b) = bubbles {
             b.soap.composite(&mut pass);
-        }
-        for w in [blood, water].into_iter().flatten() {
-            w.liquid.composite(&mut pass);
         }
         if let Some(l) = lights {
             l.glow.composite(queue, &mut pass);
@@ -337,6 +306,26 @@ impl LightScene {
     }
 }
 
+/// シャボン玉一式。
+struct BubbleScene {
+    soap: SoapPass,
+    /// 毎フレーム詰め直す列 (確保し直さないよう使い回す)。
+    list: Vec<SoapBubble>,
+}
+
+impl BubbleScene {
+    fn new(device: &wgpu::Device, color: wgpu::TextureFormat, depth: wgpu::TextureFormat) -> Self {
+        Self { soap: SoapPass::new(device, color, Some(depth)), list: Vec::new() }
+    }
+
+    fn gather(&mut self, ctx: &mut sabitori::SceneRenderContext, view: &View, state: &Fx3DState) {
+        self.list.clear();
+        state.bubbles.collect(&view.to_world(), &mut self.list);
+        let (eye, proj) = (view.view.to_cols_array_2d(), view.proj.to_cols_array_2d());
+        self.soap.draw(ctx.device, ctx.queue, ctx.encoder, eye, proj, (ctx.width, ctx.height), &self.list);
+    }
+}
+
 /// 水しぶきか血しぶき一式。
 struct LiquidScene {
     liquid: LiquidPass,
@@ -366,72 +355,7 @@ impl LiquidScene {
     }
 }
 
-/// 煙と雲一式。
-struct VaporScene {
-    pass: VaporPass,
-    /// 毎フレーム詰め直す (確保し直さないよう使い回す)。
-    list: Vec<Vapor>,
-}
-
-impl VaporScene {
-    fn new(device: &wgpu::Device, color: wgpu::TextureFormat, depth: wgpu::TextureFormat) -> Self {
-        Self { pass: VaporPass::new(device, color, Some(depth)), list: Vec::new() }
-    }
-
-    fn gather(&mut self, ctx: &mut sabitori::SceneRenderContext, view: &View, state: &Fx3DState) {
-        self.list.clear();
-        state.vapors.collect(&view.to_world(), &mut self.list);
-        let size = (ctx.width, ctx.height);
-        let (view_proj, scale_y) = view.projection();
-        self.pass.update_camera(ctx.queue, view_proj, scale_y, size);
-        self.pass.draw(ctx.device, ctx.queue, ctx.encoder, size, &self.list);
-    }
-}
-
-/// 竜巻一式。
-struct TornadoScene {
-    twisters: TwisterPass,
-    /// 毎フレーム詰め直す (確保し直さないよう使い回す)。
-    storm: Storm,
-}
-
-impl TornadoScene {
-    fn new(device: &wgpu::Device, color: wgpu::TextureFormat, depth: wgpu::TextureFormat) -> Self {
-        Self { twisters: TwisterPass::new(device, color, Some(depth)), storm: Storm::default() }
-    }
-
-    fn gather(&mut self, ctx: &mut sabitori::SceneRenderContext, view: &View, state: &Fx3DState) {
-        self.storm.clear();
-        state.tornadoes.collect(&view.to_world(), &mut self.storm);
-        let size = (ctx.width, ctx.height);
-        let (view_proj, scale_y) = view.projection();
-        self.twisters.update_camera(ctx.queue, view_proj, scale_y, size);
-        let Storm { twisters, behind, front } = &self.storm;
-        self.twisters.draw(ctx.device, ctx.queue, ctx.encoder, size, twisters, behind, front);
-    }
-}
-
-/// シャボン玉一式。
-struct BubbleScene {
-    soap: SoapPass,
-    /// 毎フレーム詰め直す列 (確保し直さないよう使い回す)。
-    list: Vec<SoapBubble>,
-}
-
-impl BubbleScene {
-    fn new(device: &wgpu::Device, color: wgpu::TextureFormat, depth: wgpu::TextureFormat) -> Self {
-        Self { soap: SoapPass::new(device, color, Some(depth)), list: Vec::new() }
-    }
-
-    fn gather(&mut self, ctx: &mut sabitori::SceneRenderContext, view: &View, state: &Fx3DState) {
-        self.list.clear();
-        state.bubbles.collect(&view.to_world(), &mut self.list);
-        let (eye, proj) = (view.view.to_cols_array_2d(), view.proj.to_cols_array_2d());
-        self.soap.draw(ctx.device, ctx.queue, ctx.encoder, eye, proj, (ctx.width, ctx.height), &self.list);
-    }
-}
-
-/// 球のマテリアル一式。
+/// 形のある物一式。
 struct MaterialScene {
     renderer: seimei::Renderer,
     mat_pass: murakumo::MaterialPass,
@@ -512,7 +436,8 @@ impl MaterialScene {
                 let rot = b.rest * glam::Quat::from_axis_angle(glam::Vec3::from(b.rot_axis), b.angle());
                 let radius = (b.radius * b.scale_curve() * b.zoom.size).max(MIN_RADIUS);
                 let model = glam::Mat4::from_scale_rotation_translation(glam::Vec3::splat(radius), rot, world);
-                let alpha = (b.alpha() * b.opacity).clamp(0.0, 1.0);
+                // 濃さは先に頭打ちにする (後だと、 濃い設定ほど薄れ始めが見えない)。
+                let alpha = b.alpha() * b.opacity.clamp(0.0, 1.0);
                 Some(murakumo::MaterialDraw {
                     material_index: b.material_index,
                     mesh,
@@ -525,7 +450,7 @@ impl MaterialScene {
                         model_id: seimei::MODEL_STANDARD,
                     },
                     layer: murakumo::LayerInstance::none(),
-                    params: b.params_now(),
+                    params: b.shader_params,
                     seed: 0.0,
                 })
             })
@@ -677,7 +602,7 @@ mod tests {
     fn 花火は頂点を中心に開いて_最後は何も残らない() {
         let Some(mut off) = Offscreen::new() else { return };
         let mut state = Fx3DState::default();
-        state.burst(320.0, 380.0, &params(FxMaterial::Hanabi));
+        state.burst(320.0, 380.0, &FxMaterial::Hanabi.natural());
         state.tick(0.2);
         let (_, rocket) = lit(&off.draw(&state));
         assert!(rocket > 0, "打ち上げの玉が見える");
@@ -736,6 +661,18 @@ mod tests {
     }
 
     #[test]
+    fn 叩いた次のコマには_もう見えている() {
+        let Some(mut off) = Offscreen::new() else { return };
+        for m in FxMaterial::all() {
+            let mut state = Fx3DState::default();
+            state.burst(320.0, 260.0, &params(m));
+            state.tick(1.0 / 60.0);
+            let seen = off.draw(&state).iter().filter(|p| p.iter().any(|c| *c > 60)).count();
+            assert!(seen > 20, "{}: {seen} 画素", m.label());
+        }
+    }
+
+    #[test]
     fn 爆発の周りは光らない() {
         let Some(mut off) = Offscreen::new() else { return };
         let mut area = |m, glow_3d| drawn(&mut off, &FxParams { glow_3d, ..params(m) });
@@ -748,7 +685,7 @@ mod tests {
         let Some(mut off) = Offscreen::new() else { return };
         let mut state = Fx3DState::default();
         // 左に球、 右の上端近くで花火 (その場で開く)。
-        state.burst(100.0, 200.0, &params(FxMaterial::from_slug("glass").expect("glass")));
+        state.burst(100.0, 200.0, &params(FxMaterial::GLASS));
         state.burst(500.0, 100.0, &params(FxMaterial::Hanabi));
         for _ in 0..12 {
             state.tick(1.0 / 60.0);
@@ -765,10 +702,9 @@ mod tests {
     fn 同じマテリアルでも一個ごとに色相を変えられる() {
         let Some(mut off) = Offscreen::new() else { return };
         let mut state = Fx3DState::default();
-        // 左は赤、 右は青の立方体。 後から上げた方の色に揃ってしまわないこと。
-        let cube = FxMaterial::from_slug("hologram").expect("hologram");
+        // 左は赤、 右は青のバリア。 後から上げた方の色に揃ってしまわないこと。
         for (x, hue) in [(160.0, 0.0), (480.0, 0.66)] {
-            state.burst(x, 250.0, &FxParams { hue_3d: hue, palette: crate::config::FxPalette::Mono, ..params(cube) });
+            state.burst(x, 250.0, &FxParams { hue_3d: hue, palette: crate::config::FxPalette::Mono, ..params(FxMaterial::SHIELD) });
         }
         for _ in 0..12 {
             state.tick(1.0 / 60.0);
@@ -785,10 +721,10 @@ mod tests {
     }
 
     #[test]
-    fn 白い画面の上でも_bubble_が白く飛ばない() {
+    fn 白い画面の上でも_shield_が白く飛ばない() {
         let Some(mut off) = Offscreen::new() else { return };
         let mut state = Fx3DState::default();
-        state.burst(320.0, 260.0, &params(FxMaterial::BUBBLE));
+        state.burst(320.0, 260.0, &params(FxMaterial::SHIELD));
         for _ in 0..12 {
             state.tick(1.0 / 60.0);
         }
@@ -820,61 +756,37 @@ mod tests {
         state.clear();
     }
 
+    /// 選んだ直後の設定で、 出てから消えるまで。
+    ///
     /// `HANABIFX_SNAPSHOT_DIR=<dir> cargo test -- --ignored 見た目を書き出す`
     #[test]
     #[ignore = "見た目の確認用 (画像を書き出すだけ)"]
-    fn マテリアルの見た目を書き出す() {
-        let mut off = Offscreen::new().expect("gpu");
-        let mut state = Fx3DState::default();
-        for m in FxMaterial::all().filter(|m| *m != FxMaterial::Hanabi) {
-            state.burst(320.0, 260.0, &params(m));
-            shoot(&mut off, &mut state, &m.slug(), &[12]);
-        }
-    }
-
-    /// クリックで出した時と同じ、 実際の画面に近い大きさで。
-    #[test]
-    #[ignore = "見た目の確認用 (画像を書き出すだけ)"]
-    fn シャボン玉の見た目を書き出す() {
-        let mut off = Offscreen::sized((1280, 800), 2).expect("gpu");
-        let mut state = Fx3DState::default();
-        state.burst(640.0, 500.0, &FxParams { count: 12, spread: 360.0, ..params(FxMaterial::BUBBLE) });
-        shoot(&mut off, &mut state, "bubble", &[6, 14, 30, 60, 84, 96, 108, 120]);
-    }
-
-    /// 出てすぐ・途中・終わり近くの 3 枚ずつ。
-    #[test]
-    #[ignore = "見た目の確認用 (画像を書き出すだけ)"]
-    fn 形のある物の見た目を書き出す() {
+    fn 全部の見た目を書き出す() {
         let mut off = Offscreen::sized((640, 400), 2).expect("gpu");
         let mut state = Fx3DState::default();
-        for m in FxMaterial::all().filter(|m| *m != FxMaterial::Hanabi) {
-            let frames = [6, 18, 48];
-            state.burst(320.0, 250.0, &params(m));
-            shoot(&mut off, &mut state, &m.slug(), &frames);
+        for m in FxMaterial::all() {
+            state.burst(320.0, 250.0, &FxParams { count: 12, spread: 360.0, ..params(m) });
+            shoot(&mut off, &mut state, &m.slug(), &[1, 3, 6, 12, 20, 30]);
         }
     }
 
-    /// クリックで出した時と同じ形で。
+    /// 早回ししない長さで、 作り込みを細かく見る。 クリックで出した時と同じ形で。
     #[test]
     #[ignore = "見た目の確認用 (画像を書き出すだけ)"]
-    fn 専用の描き方をする物の見た目を書き出す() {
+    fn 専用の描き方をする物をゆっくり書き出す() {
         let mut off = Offscreen::sized((1280, 800), 2).expect("gpu");
         let mut state = Fx3DState::default();
         for (material, frames) in [
             (FxMaterial::LIGHTNING, [2, 4, 8, 12, 16, 22, 28, 36]),
-            (FxMaterial::Spark, [2, 5, 9, 14, 20, 28, 36, 45]),
+            (FxMaterial::Spark, [2, 4, 7, 10, 14, 18, 24, 30]),
             (FxMaterial::Boom, [2, 5, 9, 15, 24, 38, 56, 76]),
             (FxMaterial::WATER, [3, 8, 14, 22, 32, 42, 54, 70]),
-            (FxMaterial::TORNADO, [4, 12, 24, 48, 80, 110, 130, 150]),
             (FxMaterial::FIRE, [3, 8, 16, 28, 40, 54, 66, 78]),
             (FxMaterial::AURA, [3, 8, 16, 30, 50, 66, 80, 94]),
-            (FxMaterial::SMOKE, [6, 18, 36, 56, 76, 96, 116, 134]),
-            (FxMaterial::CLOUD, [3, 8, 16, 40, 80, 110, 136, 156]),
             (FxMaterial::BLOOD, [1, 3, 6, 12, 30, 55, 80, 98]),
         ] {
-            state.burst(640.0, 560.0, &FxParams { count: 12, spread: 360.0, ..params(material) });
-            shoot(&mut off, &mut state, &material.slug(), &frames);
+            state.burst(640.0, 560.0, &FxParams { count: 12, spread: 360.0, lifetime: material.full_s(), ..params(material) });
+            shoot(&mut off, &mut state, &format!("slow-{}", material.slug()), &frames);
         }
     }
 
@@ -885,13 +797,12 @@ mod tests {
         let mut off = Offscreen::sized((1280, 800), 1).expect("gpu");
         let mut state = Fx3DState::default();
         for (material, frame) in [
-            (FxMaterial::Hanabi, 60),
-            (FxMaterial::Boom, 15),
-            (FxMaterial::Spark, 12),
-            (FxMaterial::WATER, 22),
-            (FxMaterial::BUBBLE, 45),
-            (FxMaterial::FIRE, 18),
-            (FxMaterial::from_slug("crystal").unwrap(), 24),
+            (FxMaterial::Hanabi, 24),
+            (FxMaterial::Boom, 5),
+            (FxMaterial::Spark, 6),
+            (FxMaterial::WATER, 10),
+            (FxMaterial::FIRE, 6),
+            (FxMaterial::CRYSTAL, 8),
         ] {
             for size_3d in [0.5, 1.0, 2.0] {
                 state.burst(640.0, 560.0, &FxParams { count: 12, spread: 360.0, size_3d, ..params(material) });

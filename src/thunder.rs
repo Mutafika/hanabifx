@@ -10,7 +10,7 @@ mod runner;
 use murakumo::{BoltSegment, Emitter};
 
 use crate::config::FxParams;
-use crate::look::{halo, zoom, Look};
+use crate::look::{halo, paced, zoom, Look};
 use crate::material::FxMaterial;
 use crate::math::{add, length, mix, scale, smoothstep, sub, ToWorld, Vec3, Zoom};
 use crate::palette::{hsv, ink, linear};
@@ -107,6 +107,8 @@ struct Strike {
     look: Look,
     zoom: Zoom,
     age: f32,
+    /// 時間の進む倍率。
+    pace: f32,
     life: f32,
 }
 
@@ -205,6 +207,7 @@ impl ThunderState {
     /// `(x, y)` へ 1 本落とす (`Spark` なら、 その周りに電気を走らせる)。 `count` は枝の数、 `spread` は枝の開き、 `speed` と
     /// `gravity` は火花の飛び方、 `lifetime` は消えるまでの長さ。
     pub fn launch(&mut self, x: f32, y: f32, params: &FxParams) {
+        let (params, pace) = &paced(params);
         let r = &mut self.rng;
         let zoom = zoom((x, y), params);
         let foot = [x, y, 0.0];
@@ -239,6 +242,7 @@ impl ThunderState {
             look: Look { glow: look.glow * GLOW, ..look },
             zoom,
             age: 0.0,
+            pace: *pace,
             life: params.lifetime,
         });
         let over = self.strikes.len().saturating_sub(MAX_STRIKES);
@@ -247,7 +251,7 @@ impl ThunderState {
 
     pub fn tick(&mut self, dt: f32) {
         self.strikes.retain_mut(|s| {
-            s.age += dt;
+            s.age += dt * s.pace;
             s.alive()
         });
     }
@@ -363,9 +367,7 @@ mod tests {
     const TO: ToWorld = ToWorld { center: (0.0, 0.0), per_px: 1.0 };
 
     fn params() -> FxParams {
-        let mut p = FxParams { count: 12, ..FxParams::default() };
-        FxMaterial::LIGHTNING.apply_motion(&mut p);
-        p
+        FxMaterial::LIGHTNING.natural()
     }
 
     fn struck(y: f32, p: &FxParams, seconds: f32) -> (Vec<BoltSegment>, Vec<Emitter>, ThunderState) {
