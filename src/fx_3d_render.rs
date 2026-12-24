@@ -752,7 +752,7 @@ mod tests {
         let mut state = Fx3DState::default();
         for (material, frames) in [
             (FxMaterial::LIGHTNING, [2, 4, 8, 12, 16, 22, 28, 36]),
-            (FxMaterial::Spark, [3, 6, 10, 16, 24, 32, 42, 52]),
+            (FxMaterial::Spark, [2, 5, 9, 14, 20, 28, 36, 45]),
             (FxMaterial::Boom, [2, 5, 9, 15, 24, 38, 56, 76]),
             (FxMaterial::WATER, [3, 8, 14, 22, 32, 42, 54, 70]),
         ] {

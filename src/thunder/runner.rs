@@ -1,33 +1,37 @@
-//! 稲妻の周りを走る火花 (`FxMaterial::Spark`)。
+//! 押した所の周りを走る電気 (`FxMaterial::Spark`)。 空からは何も落ちてこない。
 //!
 //! 1 本ごとに、 通る道を先に決めておく。 光るのは道の一部だけで、 それが細かい形を
-//! 変えながら先へ走り抜ける。 道は、 落ちた所から床を這う物と、 幹に巻き付く物の 2 種類。
+//! 変えながら先へ走り抜ける。 道は、 押した所から床を這う物と、 その周りを回る物の 2 種類。
 
 use std::f32::consts::{PI, TAU};
 
 use super::{crack, push_path, Segment, KINK};
 use crate::config::FxParams;
-use crate::math::{add, mix, on_floor, smoothstep, sub, Vec3};
+use crate::math::{mix, on_floor, smoothstep, sub, Vec3};
 use crate::rng::Rng;
 
-/// 本数 (`count` 1 つあたり): 床を這う物、 幹に巻き付く物。 と、 それぞれの上限。
+/// 本数 (`count` 1 つあたり): 床を這う物、 周りを回る物。 と、 それぞれの上限。
 const ON_FLOOR: f32 = 2.4;
-const ON_TRUNK: f32 = 1.5;
+const IN_ORBIT: f32 = 1.5;
 const MAX_EACH: usize = 60;
-/// 走り抜ける時間 (秒) と、 走り出しの偏り (大きいほど落ちた直後に集まる)。
+/// 走り抜ける時間 (秒) と、 走り出しの偏り (大きいほど押した直後に集まる)。 `AT_ONCE` 本に 1 本は、
+/// 押した瞬間に走り出す。
 const RUN_S: (f32, f32) = (0.12, 0.30);
-const EARLY: f32 = 1.15;
+const EARLY: f32 = 1.3;
+const AT_ONCE: usize = 4;
 /// 一度に光る長さ (道の長さに対する比)。
 const SPAN: (f32, f32) = (0.45, 0.80);
-/// 細かい形が変わる速さ (1/s) と、 折れ曲がりの激しさ (幹を 1 として)、 明るさのちらつき。
+/// 細かい形が変わる速さ (1/s) と、 折れ曲がりの激しさ (稲妻を 1 として)、 明るさのちらつき。
 const RESHAPE_HZ: f32 = 30.0;
 const KINKY: f32 = 3.2;
 const FLICKER: (f32, f32) = (0.45, 1.0);
-/// 太さと明るさ (幹を 1 として)。
+/// 太さと明るさ (稲妻を 1 として)。
 const WIDTH: f32 = 0.50;
 const LIGHT: (f32, f32) = (0.12, 0.34);
 /// 筋の両端が細く消えていく長さ (筋の長さに対する比): 後ろ、 先頭。
 const TAPER: (f32, f32) = (0.55, 0.12);
+/// 走り始めと終わりの、 まだ短い筋は暗くする (点に見えるので)。 この長さで元の明るさになる。
+const FULL_SPAN: f32 = 0.22;
 /// 脇に出る短い枝: 出る割合と長さ (px)。
 const TWIG_SHARE: f32 = 0.55;
 const TWIG_PX: (f32, f32) = (8.0, 26.0);
@@ -39,14 +43,17 @@ const JOINTS: usize = 3;
 const FLOOR_PX: (f32, f32) = (70.0, 210.0);
 const WANDER: f32 = 0.55;
 const HOP_PX: f32 = 34.0;
-/// 幹に巻き付く道: 長さ (幹に対する比)、 幹からの離れ (px)、 巻く数。
-const COIL_SHARE: (f32, f32) = (0.12, 0.32);
-const COIL_PX: (f32, f32) = (12.0, 40.0);
-const COIL_TURNS: (f32, f32) = (0.6, 1.6);
+/// 設定の Spread を狭めても、 床の道はこれより短くしない (360 度の時を 1 として)。
+const SHORTEST: f32 = 0.25;
+/// 周りを回る道: 押した所からの離れ (px)、 回る数、 輪の傾き (rad)、 浮く高さ (離れを 1 として)。
+const ORBIT_PX: (f32, f32) = (22.0, 78.0);
+const ORBIT_TURNS: (f32, f32) = (0.25, 0.60);
+const ORBIT_TILT: f32 = 0.9;
+const ORBIT_LIFT: f32 = 0.25;
 
 pub struct Runner {
     route: Vec<Vec3>,
-    /// 走り出す時刻 (幹が届いてからの秒)。
+    /// 走り出す時刻 (押してからの秒)。
     start: f32,
     run_s: f32,
     span: f32,
@@ -54,24 +61,25 @@ pub struct Runner {
     seed: u32,
 }
 
-/// `trunk` と `foot` の周りを走る分をまとめて作る。 床では `params.lifetime` が尽きるまで、
-/// 幹では稲妻が光っている `bolt_s` 秒の間だけ走る。
-pub fn scatter(r: &mut Rng, trunk: &[Vec3], foot: (f32, f32), bolt_s: f32, params: &FxParams) -> Vec<Runner> {
+/// `foot` の周りを、 `params.lifetime` が尽きるまで走る分をまとめて作る。
+pub fn scatter(r: &mut Rng, foot: (f32, f32), params: &FxParams) -> Vec<Runner> {
     let many = |per_count: f32| ((params.count.max(1) as f32 * per_count).ceil() as usize).min(MAX_EACH);
-    let (floor, coils) = (many(ON_FLOOR), many(ON_TRUNK));
+    let (floor, orbits) = (many(ON_FLOOR), many(IN_ORBIT));
+    let open = (params.spread / 360.0).clamp(SHORTEST, 1.0);
     let turn = r.range(0.0, TAU);
-    (0..floor + coils)
+    (0..floor + orbits)
         .map(|i| {
-            let (route, until) = if i < floor {
+            let route = if i < floor {
                 let heading = turn + (i as f32 + r.range(-0.4, 0.4)) * TAU / floor as f32;
-                (floor_route(r, foot, heading), params.lifetime)
+                floor_route(r, foot, heading, open)
             } else {
-                (coil_route(r, trunk), bolt_s)
+                orbit_route(r, foot)
             };
-            let run_s = r.range(RUN_S.0, RUN_S.1).min(until);
+            let run_s = r.range(RUN_S.0, RUN_S.1).min(params.lifetime);
+            let wait = if i % AT_ONCE == 0 { 0.0 } else { r.unit().powf(EARLY) };
             Runner {
                 route,
-                start: (until - run_s) * r.unit().powf(EARLY),
+                start: (params.lifetime - run_s) * wait,
                 run_s,
                 span: r.range(SPAN.0, SPAN.1),
                 light: r.range(LIGHT.0, LIGHT.1),
@@ -81,9 +89,9 @@ pub fn scatter(r: &mut Rng, trunk: &[Vec3], foot: (f32, f32), bolt_s: f32, param
         .collect()
 }
 
-/// `foot` から `heading` の向きへ、 ふらつきながら床を這う道。
-fn floor_route(r: &mut Rng, foot: (f32, f32), mut heading: f32) -> Vec<Vec3> {
-    let step = r.range(FLOOR_PX.0, FLOOR_PX.1) / WAYPOINTS as f32;
+/// `foot` から `heading` の向きへ、 ふらつきながら床を這う道。 `open` は長さの倍率。
+fn floor_route(r: &mut Rng, foot: (f32, f32), mut heading: f32, open: f32) -> Vec<Vec3> {
+    let step = open * r.range(FLOOR_PX.0, FLOOR_PX.1) / WAYPOINTS as f32;
     // 高く跳ねる物は少ない。
     let hop = HOP_PX * r.unit().powi(2);
     let (mut right, mut near) = (0.0, 0.0);
@@ -99,23 +107,18 @@ fn floor_route(r: &mut Rng, foot: (f32, f32), mut heading: f32) -> Vec<Vec3> {
         .collect()
 }
 
-/// 幹の途中から離れて、 巻き付きながら進み、 また幹へ戻る道。
-fn coil_route(r: &mut Rng, trunk: &[Vec3]) -> Vec<Vec3> {
-    let share = r.range(COIL_SHARE.0, COIL_SHARE.1);
-    let from = r.range(0.0, 1.0 - share);
-    let (away, turns, phase) = (r.range(COIL_PX.0, COIL_PX.1), r.range(COIL_TURNS.0, COIL_TURNS.1), r.range(0.0, TAU));
-    let mut route: Vec<Vec3> = (0..=WAYPOINTS)
+/// 押した所の周りを、 傾いた輪に沿って回る道。
+fn orbit_route(r: &mut Rng, foot: (f32, f32)) -> Vec<Vec3> {
+    let (away, turns, phase) = (r.range(ORBIT_PX.0, ORBIT_PX.1), r.range(ORBIT_TURNS.0, ORBIT_TURNS.1), r.range(0.0, TAU));
+    let turns = if r.unit() < 0.5 { -turns } else { turns };
+    let (rise, run) = r.range(-ORBIT_TILT, ORBIT_TILT).sin_cos();
+    (0..=WAYPOINTS)
         .map(|i| {
-            let t = i as f32 / WAYPOINTS as f32;
-            let away = away * (PI * t).sin();
-            let (sin, cos) = (phase + turns * TAU * t).sin_cos();
-            add(along(trunk, from + share * t), [cos * away, 0.0, sin * away])
+            let (sin, cos) = (phase + turns * TAU * i as f32 / WAYPOINTS as f32).sin_cos();
+            let away = away * r.range(0.85, 1.15);
+            on_floor(foot, [cos * away * run, cos * away * rise + ORBIT_LIFT * away, sin * away])
         })
-        .collect();
-    if r.unit() < 0.5 {
-        route.reverse();
-    }
-    route
+        .collect()
 }
 
 /// 折れ線の、 根元から `t` (0..=1) の所。
@@ -131,7 +134,7 @@ impl Runner {
         self.start + self.run_s
     }
 
-    /// 幹が届いて `since` 秒後に光っている所を積む。
+    /// 押してから `since` 秒後に光っている所を積む。
     pub fn light_up(&self, since: f32, out: &mut Vec<Segment>) {
         let u = (since - self.start) / self.run_s;
         if !(0.0..1.0).contains(&u) {
@@ -140,7 +143,7 @@ impl Runner {
         let head = u * (1.0 + self.span);
         let (tail, head) = ((head - self.span).max(0.0), head.min(1.0));
         let r = &mut Rng::seeded(self.seed, (since * RESHAPE_HZ) as u32);
-        let light = self.light * r.range(FLICKER.0, FLICKER.1);
+        let light = self.light * r.range(FLICKER.0, FLICKER.1) * smoothstep(0.0, FULL_SPAN, head - tail);
 
         let joint = |i: usize| along(&self.route, tail + (head - tail) * i as f32 / JOINTS as f32);
         let mut path = vec![joint(0)];
@@ -168,11 +171,9 @@ mod tests {
     use crate::math::length;
 
     const FOOT: (f32, f32) = (400.0, 500.0);
-    const BOLT_S: f32 = 0.5;
 
     fn made(count: u32) -> Vec<Runner> {
-        let trunk = [[380.0, 0.0, 0.0], [430.0, 250.0, 0.0], [400.0, 500.0, 0.0]];
-        scatter(&mut Rng::default(), &trunk, FOOT, BOLT_S, &FxParams { count, lifetime: 0.9, ..FxParams::default() })
+        scatter(&mut Rng::default(), FOOT, &FxParams { count, lifetime: 0.9, ..FxParams::default() })
     }
 
     fn lit(x: &Runner, u: f32) -> Vec<Segment> {
@@ -213,15 +214,16 @@ mod tests {
     }
 
     #[test]
-    fn 床の道は足元から_幹の道は幹に沿って() {
+    fn 床の道は押した所から出て_輪の道はその周りを回る() {
         let all = made(12);
+        assert!(all.iter().filter(|x| x.start == 0.0).count() >= 8, "押した瞬間から走る");
         let floor = (12.0 * ON_FLOOR).ceil() as usize;
         for x in &all[..floor] {
             assert_eq!((x.route[0][0], x.route[0][1]), FOOT);
         }
         for x in &all[floor..] {
-            assert!(x.end_s() <= BOLT_S + 1e-4, "幹が消えたら巻き付かない");
-            assert!(x.route.iter().all(|p| (p[0] - 405.0).abs() < 25.0 + COIL_PX.1 && p[1] <= FOOT.1));
+            let far = |p: &Vec3| length(sub(*p, [FOOT.0, FOOT.1, 0.0]));
+            assert!(x.route.iter().all(|p| (3.0..ORBIT_PX.1 * 1.7).contains(&far(p))), "{:?}", x.route);
         }
     }
 }

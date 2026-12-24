@@ -17,7 +17,7 @@ pub enum FxMaterial {
     Murakumo(usize),
     /// その場で起きる爆発 (`explosion.rs`)。
     Boom,
-    /// 落ちた後も周りを電気が走る稲妻 (`thunder.rs`)。
+    /// 押した所の周りを走る電気 (`thunder/runner.rs`)。
     Spark,
 }
 
@@ -71,8 +71,8 @@ const HANABI_MOTION: Motion = (520.0, 160.0, 1.5);
 /// 爆発: speed = 火の玉の大きさと破片の勢い、 gravity = 破片の落ち方、 lifetime = 煙が
 /// 消えるまで。
 const BOOM_MOTION: Motion = (520.0, 520.0, 1.5);
-/// 電気の走る稲妻: speed / gravity = 火花の飛び方、 lifetime = 電気が走り終わるまで。
-const SPARK_MOTION: Motion = (520.0, 900.0, 0.95);
+/// 周りを走る電気: speed / gravity = 火花の飛び方、 lifetime = 走り終わるまで。
+const SPARK_MOTION: Motion = (420.0, 900.0, 0.8);
 
 impl FxMaterial {
     pub const BUBBLE: FxMaterial = FxMaterial::Murakumo(0);

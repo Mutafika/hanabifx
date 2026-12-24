@@ -3,7 +3,7 @@
 //! ここが作るのは折れ線の形と明るさだけ。 まぶしい芯と周りの空気の光は murakumo の
 //! `BoltPass`、 火花は `EmberPass`、 にじみは `GlowPass` が描く。 座標は論理 px。
 //!
-//! `FxMaterial::Spark` では、 落ちた後もしばらく周りに電気が走る ([`runner`])。
+//! `FxMaterial::Spark` では稲妻は落とさず、 押した所の周りを電気が走る ([`runner`])。
 
 mod runner;
 
@@ -73,9 +73,6 @@ const MOLTEN: Vec3 = [1.0, 0.62, 0.26];
 /// にじみの広さ (花火の既定を 1 として)。
 const GLOW: f32 = 1.5;
 
-/// `Spark` で、 稲妻そのものが光っている長さ (寿命に対する比)。 残りは走る火花だけ。
-const SPARK_BOLT_SHARE: f32 = 0.6;
-
 /// 稲妻の色の鮮やかさ。
 const SATURATION: f32 = 0.72;
 
@@ -98,9 +95,13 @@ struct Spark {
 
 struct Strike {
     foot: Vec3,
+    /// 落ちてくる稲妻。 `Spark` では空。
     segments: Vec<Segment>,
     sparks: Vec<Spark>,
+    /// 周りを走る電気。 `Spark` だけ。
     runners: Vec<Runner>,
+    /// 稲妻が押した所に届くまで (秒)。
+    fall_s: f32,
     gravity: f32,
     color: Vec3,
     look: Look,
@@ -112,7 +113,7 @@ struct Strike {
 impl Strike {
     /// 今の明るさ (幹、 枝)。
     fn light(&self) -> (f32, f32) {
-        let t = self.age - FALL_S;
+        let t = self.age - self.fall_s;
         if t < 0.0 {
             return (0.22, 0.22);
         }
@@ -132,13 +133,12 @@ impl Strike {
     fn alive(&self) -> bool {
         let sparks = self.sparks.iter().map(|s| s.burn_s).fold(0.0, f32::max);
         let runners = self.runners.iter().map(Runner::end_s).fold(0.0, f32::max);
-        self.age < FALL_S + self.life.max(sparks).max(runners)
+        self.age < self.fall_s + self.life.max(sparks).max(runners)
     }
 
     fn collect(&self, to: &ToWorld, bolts: &mut Vec<BoltSegment>, emitters: &mut Vec<Emitter>) {
         let to = &to.zoomed(self.zoom);
         let (trunk, branch) = self.light();
-        let tip = self.age / FALL_S;
         let gain = LIGHT * self.look.gain;
         let bolt = |s: &Segment, light: f32| BoltSegment {
             from: to.point(s.from),
@@ -149,11 +149,13 @@ impl Strike {
             from_light: gain * light * s.light.0,
             to_light: gain * light * s.light.1,
         };
-        if self.age < FALL_S + self.life {
+        let falls = !self.segments.is_empty();
+        if falls && self.age < self.fall_s + self.life {
+            let tip = self.age / self.fall_s;
             let reached = self.segments.iter().filter(|s| s.at <= tip);
             bolts.extend(reached.map(|s| bolt(s, if s.trunk { trunk } else { branch })));
         }
-        let since = self.age - FALL_S;
+        let since = self.age - self.fall_s;
         if since < 0.0 {
             return;
         }
@@ -162,14 +164,16 @@ impl Strike {
             runner.light_up(since, &mut running);
         }
         bolts.extend(running.iter().map(|s| bolt(s, 1.0)));
-        emitters.extend(halo(Emitter {
-            origin: to.point(self.foot),
-            age: since,
-            burn_s: self.life,
-            head_color: scale(mix(self.color, [1.0; 3], 0.35), FOOT_LIGHT * self.look.gain * trunk),
-            head_width: FOOT_PX * to.per_px,
-            ..Emitter::default()
-        }));
+        if falls {
+            emitters.extend(halo(Emitter {
+                origin: to.point(self.foot),
+                age: since,
+                burn_s: self.life,
+                head_color: scale(mix(self.color, [1.0; 3], 0.35), FOOT_LIGHT * self.look.gain * trunk),
+                head_width: FOOT_PX * to.per_px,
+                ..Emitter::default()
+            }));
+        }
         emitters.extend(self.sparks.iter().filter(|s| since < s.burn_s).map(|s| {
             let left = 1.0 - since / s.burn_s;
             Emitter {
@@ -198,23 +202,19 @@ pub struct ThunderState {
 }
 
 impl ThunderState {
-    /// `(x, y)` へ 1 本落とす。 `count` は枝の数、 `spread` は枝の開き、 `speed` と
+    /// `(x, y)` へ 1 本落とす (`Spark` なら、 その周りに電気を走らせる)。 `count` は枝の数、 `spread` は枝の開き、 `speed` と
     /// `gravity` は火花の飛び方、 `lifetime` は消えるまでの長さ。
     pub fn launch(&mut self, x: f32, y: f32, params: &FxParams) {
         let r = &mut self.rng;
         let zoom = zoom((x, y), params);
-        let drop = ((y + OFFSCREEN_PX) / zoom.size).clamp(REACH_PX.0, REACH_PX.1);
-        let from_sky = drop * zoom.size >= y;
         let foot = [x, y, 0.0];
-        let top = [x + r.range(-LEAN, LEAN) * drop, y - drop, 0.0];
-        let segments = grow(r, top, foot, from_sky, params);
-        let sparking = params.material == FxMaterial::Spark;
-        let life = params.lifetime * if sparking { SPARK_BOLT_SHARE } else { 1.0 };
-        let runners = if sparking {
-            let trunk: Vec<Vec3> = segments.iter().filter(|s| s.trunk).map(|s| s.from).collect();
-            runner::scatter(r, &trunk, (x, y), life, params)
+        let (segments, runners, fall_s) = if params.material == FxMaterial::Spark {
+            (Vec::new(), runner::scatter(r, (x, y), params), 0.0)
         } else {
-            Vec::new()
+            let drop = ((y + OFFSCREEN_PX) / zoom.size).clamp(REACH_PX.0, REACH_PX.1);
+            let from_sky = drop * zoom.size >= y;
+            let top = [x + r.range(-LEAN, LEAN) * drop, y - drop, 0.0];
+            (grow(r, top, foot, from_sky, params), Vec::new(), FALL_S)
         };
 
         let sparks = ((params.count.max(1) as f32 * SPARKS_PER_COUNT) as usize).min(MAX_SPARKS);
@@ -236,12 +236,13 @@ impl ThunderState {
             segments,
             sparks,
             runners,
+            fall_s,
             gravity: params.gravity,
             color,
             look: Look { glow: look.glow * GLOW, ..look },
             zoom,
             age: 0.0,
-            life,
+            life: params.lifetime,
         });
         let over = self.strikes.len().saturating_sub(MAX_STRIKES);
         self.strikes.drain(..over);
@@ -441,16 +442,20 @@ mod tests {
     }
 
     #[test]
-    fn spark_は落ちた後もしばらく周りを電気が走る() {
-        let mut p = params();
+    fn spark_は稲妻を落とさず_押した所の周りだけを走る() {
+        let mut p = FxParams { spread: 360.0, ..params() };
         assert!(struck(500.0, &p, 0.1).2.strikes[0].runners.is_empty(), "普通の稲妻には無い");
         p.material = FxMaterial::Spark;
         p.material.apply_motion(&mut p);
-        let bolt_s = FALL_S + p.lifetime * SPARK_BOLT_SHARE;
-        let moments = (1..10).map(|i| bolt_s + (p.lifetime * (1.0 - SPARK_BOLT_SHARE)) * i as f32 / 10.0);
-        let running = moments.filter(|s| !struck(500.0, &p, *s).0.is_empty()).count();
-        assert!(running >= 6, "稲妻が消えた後も走っている {running}");
-        assert!(struck(500.0, &p, 3.0).2.is_empty());
+        for i in 1..9 {
+            let (bolts, ..) = struck(500.0, &p, p.lifetime * i as f32 / 10.0);
+            assert!(!bolts.is_empty(), "{i}: 途切れない");
+            let far = bolts.iter().map(|b| length(sub(b.to, [400.0, -500.0, 0.0]))).fold(0.0, f32::max);
+            assert!(far < 280.0, "{i}: 空からは何も来ない {far}");
+        }
+        let (_, emitters, s) = struck(500.0, &p, 0.05);
+        assert!(emitters.iter().all(|e| e.head_width <= SPARK_WIDTH_PX), "足元を大きく光らせない");
+        assert!(s.strikes[0].segments.is_empty() && struck(500.0, &p, 3.0).2.is_empty());
     }
 
     #[test]
