@@ -3,14 +3,19 @@
 //! render pass and one camera:
 //!
 //! - [`MaterialScene`]: a seimei renderer (icosphere mesh + lights)
-//!   plus a murakumo `MaterialPass` for the ray-marched spheres
-//! - [`LightScene`]: fireworks, lightning and explosions (`hanabi.rs`,
-//!   `thunder.rs`, `explosion.rs`), accumulated as unclamped light in
-//!   murakumo's `GlowPass` and developed onto the overlay
+//!   plus a murakumo `MaterialPass` for the shaped objects
+//! - [`LightScene`]: fireworks, lightning, explosions and flames
+//!   (`hanabi.rs`, `thunder.rs`, `explosion.rs`, `blaze.rs`),
+//!   accumulated as unclamped light in murakumo's `GlowPass` and
+//!   developed onto the overlay
 //! - [`BubbleScene`]: murakumo's `SoapPass` for the soap bubbles
 //!   (`bubble.rs`)
-//! - [`WaterScene`]: murakumo's `LiquidPass` for the splashes
-//!   (`splash.rs`)
+//! - [`LiquidScene`]: murakumo's `LiquidPass` for the splashes
+//!   (`splash.rs`) and, in its thick shading, blood (`blood.rs`)
+//! - [`TornadoScene`]: murakumo's `TwisterPass` for the tornadoes
+//!   (`tornado.rs`)
+//! - [`VaporScene`]: murakumo's `VaporPass` for smoke and clouds
+//!   (`vapor.rs`)
 //!
 //! Each is built lazily on the first frame that needs it, so a 2D-only
 //! setup never touches the GPU here and a fireworks-only setup never
@@ -19,12 +24,14 @@
 use std::sync::Arc;
 
 use murakumo::{
-    Blast, BlastPass, BoltPass, BoltSegment, Drop, EmberPass, Emitter, GlowPass, LiquidPass, Ripple, SoapBubble, SoapPass,
+    Blast, BlastPass, BoltPass, BoltSegment, Drop, EmberPass, Emitter, Flame, FlamePass, GlowPass, LiquidPass, Ripple, SoapBubble,
+    SoapPass, TwisterPass, Vapor, VaporPass,
 };
 
 use crate::fx_3d::{Fx3DState, WORLD_PX_PER_UNIT};
 use crate::math::ToWorld;
 use crate::shape::Shape;
+use crate::tornado::Storm;
 
 /// Vertical field of view. Must be perspective — the materials compute
 /// `view_dir` per fragment and an orthographic camera breaks the
@@ -75,12 +82,18 @@ pub struct SceneSlot {
     gpu: Option<GpuHandles>,
     /// 球のマテリアル。 初めて球を描く時に作る。
     materials: Option<MaterialScene>,
-    /// 花火・稲妻・爆発。 初めて出す時に作る。
+    /// 花火・稲妻・爆発・炎。 初めて出す時に作る。
     lights: Option<LightScene>,
     /// シャボン玉。 初めて出す時に作る。
     bubbles: Option<BubbleScene>,
     /// 水しぶき。 初めて出す時に作る。
-    water: Option<WaterScene>,
+    water: Option<LiquidScene>,
+    /// 血しぶき。 初めて出す時に作る。
+    blood: Option<LiquidScene>,
+    /// 竜巻。 初めて出す時に作る。
+    tornadoes: Option<TornadoScene>,
+    /// 煙と雲。 初めて出す時に作る。
+    vapors: Option<VaporScene>,
 }
 
 impl SceneSlot {
@@ -101,12 +114,22 @@ impl SceneSlot {
         if !state.shines() && let Some(l) = self.lights.as_mut() {
             l.glow.release();
             l.blasts.release();
+            l.flames = None;
         }
         if state.bubbles.is_empty() && let Some(b) = self.bubbles.as_mut() {
             b.soap.release();
         }
         if state.splashes.is_empty() && let Some(w) = self.water.as_mut() {
             w.liquid.release();
+        }
+        if state.tornadoes.is_empty() && let Some(t) = self.tornadoes.as_mut() {
+            t.twisters.release();
+        }
+        if state.vapors.is_empty() && let Some(v) = self.vapors.as_mut() {
+            v.pass.release();
+        }
+        if state.bloods.is_empty() && let Some(b) = self.blood.as_mut() {
+            b.liquid.release();
         }
         if state.is_empty() {
             return;
@@ -133,9 +156,24 @@ impl SceneSlot {
             &*b
         });
         let water = (!state.splashes.is_empty()).then(|| {
-            let w = self.water.get_or_insert_with(|| WaterScene::new(device, ctx.surface_format, ctx.depth_format));
-            w.gather(ctx, &view, state);
+            let w = self.water.get_or_insert_with(|| LiquidScene::new(LiquidPass::new(device, ctx.surface_format, Some(ctx.depth_format))));
+            w.gather(ctx, &view, |to, drops, ripples| state.splashes.collect(to, drops, ripples));
             &*w
+        });
+        let blood = (!state.bloods.is_empty()).then(|| {
+            let b = self.blood.get_or_insert_with(|| LiquidScene::new(LiquidPass::thick(device, ctx.surface_format, Some(ctx.depth_format))));
+            b.gather(ctx, &view, |to, drops, _| state.bloods.collect(to, drops));
+            &*b
+        });
+        let vapors = (!state.vapors.is_empty()).then(|| {
+            let v = self.vapors.get_or_insert_with(|| VaporScene::new(device, ctx.surface_format, ctx.depth_format));
+            v.gather(ctx, &view, state);
+            &*v
+        });
+        let tornadoes = (!state.tornadoes.is_empty()).then(|| {
+            let t = self.tornadoes.get_or_insert_with(|| TornadoScene::new(device, ctx.surface_format, ctx.depth_format));
+            t.gather(ctx, &view, state);
+            &*t
         });
         let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("hanabifx-3d"),
@@ -164,10 +202,16 @@ impl SceneSlot {
         if let Some(m) = self.materials.as_mut().filter(|_| !state.bursts.is_empty()) {
             m.render(device, queue, &mut pass, &view, state);
         }
+        if let Some(t) = tornadoes {
+            t.twisters.composite(&mut pass);
+        }
+        if let Some(v) = vapors {
+            v.pass.composite(&mut pass);
+        }
         if let Some(b) = bubbles {
             b.soap.composite(&mut pass);
         }
-        if let Some(w) = water {
+        for w in [blood, water].into_iter().flatten() {
             w.liquid.composite(&mut pass);
         }
         if let Some(l) = lights {
@@ -212,14 +256,17 @@ impl View {
     }
 }
 
-/// 光を貯めて現像する物 (花火・稲妻・爆発) 一式。
+/// 光を貯めて現像する物 (花火・稲妻・爆発・炎) 一式。
 struct LightScene {
     blasts: BlastPass,
+    /// 炎が出ている間だけ持つ。
+    flames: Option<FlamePass>,
     bolts: BoltPass,
     embers: EmberPass,
     glow: GlowPass,
     // 毎フレーム詰め直す列 (確保し直さないよう使い回す)。
     blast_list: Vec<Blast>,
+    flame_list: Vec<Flame>,
     bolt_list: Vec<BoltSegment>,
     emitters: Vec<Emitter>,
 }
@@ -230,10 +277,12 @@ impl LightScene {
         glow.set_exposure(EXPOSURE);
         Self {
             blasts: BlastPass::new(device),
+            flames: None,
             bolts: BoltPass::new(device),
             embers: EmberPass::new(device),
             glow,
             blast_list: Vec::new(),
+            flame_list: Vec::new(),
             bolt_list: Vec::new(),
             emitters: Vec::new(),
         }
@@ -246,12 +295,14 @@ impl LightScene {
             self.glow.set_whiten(look.white);
         }
         self.blast_list.clear();
+        self.flame_list.clear();
         self.bolt_list.clear();
         self.emitters.clear();
         let to = view.to_world();
         state.hanabi.collect(&to, &mut self.emitters);
         state.thunder.collect(&to, &mut self.bolt_list, &mut self.emitters);
         state.explosions.collect(&to, &mut self.blast_list, &mut self.emitters);
+        state.blazes.collect(&to, &mut self.flame_list, &mut self.emitters);
 
         let (device, queue, size) = (ctx.device, ctx.queue, (ctx.width, ctx.height));
         let (view_proj, scale_y) = view.projection();
@@ -264,10 +315,20 @@ impl LightScene {
         } else {
             self.blasts.release();
         }
+        if state.blazes.is_empty() {
+            self.flames = None;
+        } else {
+            let flames = self.flames.get_or_insert_with(|| FlamePass::new(device));
+            flames.update_camera(queue, view_proj, scale_y, size);
+            flames.draw(device, queue, ctx.encoder, size, &self.flame_list);
+        }
         // 下を隠す煙が先、 足し算の火の粉が最後。
         let mut pass = self.glow.begin(device, ctx.encoder, size);
         if smoky {
             self.blasts.composite(&mut pass);
+        }
+        if let Some(flames) = &self.flames {
+            flames.composite(&mut pass);
         }
         self.bolts.render(device, queue, &mut pass, &self.bolt_list);
         self.embers.render(device, queue, &mut pass, &self.emitters);
@@ -276,27 +337,77 @@ impl LightScene {
     }
 }
 
-/// 水しぶき一式。
-struct WaterScene {
+/// 水しぶきか血しぶき一式。
+struct LiquidScene {
     liquid: LiquidPass,
     // 毎フレーム詰め直す列 (確保し直さないよう使い回す)。
     drops: Vec<Drop>,
     ripples: Vec<Ripple>,
 }
 
-impl WaterScene {
-    fn new(device: &wgpu::Device, color: wgpu::TextureFormat, depth: wgpu::TextureFormat) -> Self {
-        Self { liquid: LiquidPass::new(device, color, Some(depth)), drops: Vec::new(), ripples: Vec::new() }
+impl LiquidScene {
+    fn new(liquid: LiquidPass) -> Self {
+        Self { liquid, drops: Vec::new(), ripples: Vec::new() }
     }
 
-    fn gather(&mut self, ctx: &mut sabitori::SceneRenderContext, view: &View, state: &Fx3DState) {
+    fn gather(
+        &mut self,
+        ctx: &mut sabitori::SceneRenderContext,
+        view: &View,
+        collect: impl FnOnce(&ToWorld, &mut Vec<Drop>, &mut Vec<Ripple>),
+    ) {
         self.drops.clear();
         self.ripples.clear();
-        state.splashes.collect(&view.to_world(), &mut self.drops, &mut self.ripples);
+        collect(&view.to_world(), &mut self.drops, &mut self.ripples);
         let size = (ctx.width, ctx.height);
         let (view_proj, scale_y) = view.projection();
         self.liquid.update_camera(ctx.queue, view_proj, scale_y, size);
         self.liquid.draw(ctx.device, ctx.queue, ctx.encoder, size, &self.drops, &self.ripples);
+    }
+}
+
+/// 煙と雲一式。
+struct VaporScene {
+    pass: VaporPass,
+    /// 毎フレーム詰め直す (確保し直さないよう使い回す)。
+    list: Vec<Vapor>,
+}
+
+impl VaporScene {
+    fn new(device: &wgpu::Device, color: wgpu::TextureFormat, depth: wgpu::TextureFormat) -> Self {
+        Self { pass: VaporPass::new(device, color, Some(depth)), list: Vec::new() }
+    }
+
+    fn gather(&mut self, ctx: &mut sabitori::SceneRenderContext, view: &View, state: &Fx3DState) {
+        self.list.clear();
+        state.vapors.collect(&view.to_world(), &mut self.list);
+        let size = (ctx.width, ctx.height);
+        let (view_proj, scale_y) = view.projection();
+        self.pass.update_camera(ctx.queue, view_proj, scale_y, size);
+        self.pass.draw(ctx.device, ctx.queue, ctx.encoder, size, &self.list);
+    }
+}
+
+/// 竜巻一式。
+struct TornadoScene {
+    twisters: TwisterPass,
+    /// 毎フレーム詰め直す (確保し直さないよう使い回す)。
+    storm: Storm,
+}
+
+impl TornadoScene {
+    fn new(device: &wgpu::Device, color: wgpu::TextureFormat, depth: wgpu::TextureFormat) -> Self {
+        Self { twisters: TwisterPass::new(device, color, Some(depth)), storm: Storm::default() }
+    }
+
+    fn gather(&mut self, ctx: &mut sabitori::SceneRenderContext, view: &View, state: &Fx3DState) {
+        self.storm.clear();
+        state.tornadoes.collect(&view.to_world(), &mut self.storm);
+        let size = (ctx.width, ctx.height);
+        let (view_proj, scale_y) = view.projection();
+        self.twisters.update_camera(ctx.queue, view_proj, scale_y, size);
+        let Storm { twisters, behind, front } = &self.storm;
+        self.twisters.draw(ctx.device, ctx.queue, ctx.encoder, size, twisters, behind, front);
     }
 }
 
@@ -415,7 +526,7 @@ impl MaterialScene {
                     },
                     layer: murakumo::LayerInstance::none(),
                     params: b.params_now(),
-                    seed: b.pattern_seed,
+                    seed: 0.0,
                 })
             })
             .collect();
@@ -654,10 +765,10 @@ mod tests {
     fn 同じマテリアルでも一個ごとに色相を変えられる() {
         let Some(mut off) = Offscreen::new() else { return };
         let mut state = Fx3DState::default();
-        // 左は赤、 右は青の炎。 後から上げた方の色に揃ってしまわないこと。
-        let fire = FxMaterial::from_slug("fire").expect("fire");
+        // 左は赤、 右は青の立方体。 後から上げた方の色に揃ってしまわないこと。
+        let cube = FxMaterial::from_slug("hologram").expect("hologram");
         for (x, hue) in [(160.0, 0.0), (480.0, 0.66)] {
-            state.burst(x, 250.0, &FxParams { hue_3d: hue, palette: crate::config::FxPalette::Mono, ..params(fire) });
+            state.burst(x, 250.0, &FxParams { hue_3d: hue, palette: crate::config::FxPalette::Mono, ..params(cube) });
         }
         for _ in 0..12 {
             state.tick(1.0 / 60.0);
@@ -744,10 +855,10 @@ mod tests {
         }
     }
 
-    /// 稲妻・爆発・水しぶきを、 クリックで出した時と同じ形で。
+    /// クリックで出した時と同じ形で。
     #[test]
     #[ignore = "見た目の確認用 (画像を書き出すだけ)"]
-    fn 稲妻と爆発と水しぶきの見た目を書き出す() {
+    fn 専用の描き方をする物の見た目を書き出す() {
         let mut off = Offscreen::sized((1280, 800), 2).expect("gpu");
         let mut state = Fx3DState::default();
         for (material, frames) in [
@@ -755,6 +866,12 @@ mod tests {
             (FxMaterial::Spark, [2, 5, 9, 14, 20, 28, 36, 45]),
             (FxMaterial::Boom, [2, 5, 9, 15, 24, 38, 56, 76]),
             (FxMaterial::WATER, [3, 8, 14, 22, 32, 42, 54, 70]),
+            (FxMaterial::TORNADO, [4, 12, 24, 48, 80, 110, 130, 150]),
+            (FxMaterial::FIRE, [3, 8, 16, 28, 40, 54, 66, 78]),
+            (FxMaterial::AURA, [3, 8, 16, 30, 50, 66, 80, 94]),
+            (FxMaterial::SMOKE, [6, 18, 36, 56, 76, 96, 116, 134]),
+            (FxMaterial::CLOUD, [3, 8, 16, 40, 80, 110, 136, 156]),
+            (FxMaterial::BLOOD, [1, 3, 6, 12, 30, 55, 80, 98]),
         ] {
             state.burst(640.0, 560.0, &FxParams { count: 12, spread: 360.0, ..params(material) });
             shoot(&mut off, &mut state, &material.slug(), &frames);
@@ -773,7 +890,7 @@ mod tests {
             (FxMaterial::Spark, 12),
             (FxMaterial::WATER, 22),
             (FxMaterial::BUBBLE, 45),
-            (FxMaterial::from_slug("fire").unwrap(), 18),
+            (FxMaterial::FIRE, 18),
             (FxMaterial::from_slug("crystal").unwrap(), 24),
         ] {
             for size_3d in [0.5, 1.0, 2.0] {

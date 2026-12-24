@@ -8,8 +8,6 @@ use crate::math::{add, hash, length, scale, sub, Vec3};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {
-    /// 体積の模様 (炎や煙) を入れる球。
-    Ball,
     /// 割れたガラスのかけら。
     Shard(u8),
     /// 先の尖った六角の結晶。
@@ -41,7 +39,7 @@ impl Shape {
     pub fn all() -> impl Iterator<Item = Shape> {
         use Shape::*;
         let varied = [Shard as fn(u8) -> Shape, Gem, Chunk, Boulder, Pillar];
-        let plain = [Ball, Nut, Heart, Dome, Cube, Card, Curtain];
+        let plain = [Nut, Heart, Dome, Cube, Card, Curtain];
         varied.into_iter().flat_map(|of| (0..VARIANTS).map(of)).chain(plain)
     }
 
@@ -65,7 +63,6 @@ impl Shape {
 
     pub fn mesh(self) -> RenderMesh {
         match self {
-            Shape::Ball => seimei::procedural::icosphere(1.0, 2),
             Shape::Shard(v) => shard(v.into()),
             Shape::Gem(v) => gem(v.into()),
             Shape::Chunk(v) => chunk(v.into()),

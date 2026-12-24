@@ -7,10 +7,10 @@
 
 use murakumo::{Blast, Emitter};
 
-use crate::config::{FxPalette, FxParams};
+use crate::config::FxParams;
 use crate::look::{zoom, Look};
 use crate::math::{add, length, mix, scale, smoothstep, ToWorld, Vec3, Zoom};
-use crate::palette::{linear, pick_color, vivid};
+use crate::palette::ink;
 use crate::rng::Rng;
 
 /// 同時に描く数。 超えたら古い方から消す。
@@ -201,10 +201,7 @@ impl ExplosionState {
                 }
             })
             .collect();
-        let colors = match params.palette {
-            FxPalette::Default => [HOT, COOL],
-            palette => [r.next(), r.next()].map(|n| vivid(linear(pick_color(palette, n as usize % 5, r.unit(), 0)))),
-        };
+        let colors = [HOT, COOL].map(|color| ink(params.palette, r).unwrap_or(color));
         self.explosions.push(Explosion {
             center: [x, y, 0.0],
             radius_px,

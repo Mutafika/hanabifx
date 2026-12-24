@@ -9,11 +9,11 @@ mod runner;
 
 use murakumo::{BoltSegment, Emitter};
 
-use crate::config::{FxPalette, FxParams};
+use crate::config::FxParams;
 use crate::look::{halo, zoom, Look};
 use crate::material::FxMaterial;
 use crate::math::{add, length, mix, scale, smoothstep, sub, ToWorld, Vec3, Zoom};
-use crate::palette::{hsv, linear, pick_color, vivid};
+use crate::palette::{hsv, ink, linear};
 use crate::rng::Rng;
 use runner::Runner;
 
@@ -226,10 +226,7 @@ impl ThunderState {
                 Spark { vel: scale(dir, speed / length(dir)), burn_s: r.range(SPARK_S.0, SPARK_S.1), seed: r.next() }
             })
             .collect();
-        let color = match params.palette {
-            FxPalette::Default => linear(hsv(params.hue_3d, SATURATION, 1.0)),
-            palette => vivid(linear(pick_color(palette, r.next() as usize % 5, r.unit(), 0))),
-        };
+        let color = ink(params.palette, r).unwrap_or_else(|| linear(hsv(params.hue_3d, SATURATION, 1.0)));
         let look = Look::of(params);
         self.strikes.push(Strike {
             foot,
@@ -360,6 +357,7 @@ fn push_path(out: &mut Vec<Segment>, path: &[Vec3], (start, end): (f32, f32), tr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::FxPalette;
     use crate::material::FxMaterial;
 
     const TO: ToWorld = ToWorld { center: (0.0, 0.0), per_px: 1.0 };

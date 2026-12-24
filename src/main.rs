@@ -16,6 +16,8 @@
 //! - 設定 GUI: +/- ボタン (drag slider 無し) で各 param を編集、 変更は
 //!   即時 fx 反映 + TOML 永続化
 
+mod blaze;
+mod blood;
 mod bubble;
 mod config;
 mod explosion;
@@ -38,6 +40,8 @@ mod shape;
 mod splash;
 mod status_menu;
 mod thunder;
+mod tornado;
+mod vapor;
 
 use std::sync::{Arc, Mutex};
 

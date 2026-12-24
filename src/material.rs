@@ -42,8 +42,8 @@ const MURAKUMO_MOTION: [Motion; MATERIAL_COUNT] = [
     /*  2 Portal    */ (100.0,    0.0, 1.8),
     /*  3 Grid      */ ( 80.0,    0.0, 1.6),
     /*  4 Water     */ (380.0,  800.0, 1.1), // しぶきの高さ、 落ちる速さ、 粒の寿命
-    /*  5 Fire      */ (320.0, -260.0, 0.9),
-    /*  6 Smoke     */ (120.0, -150.0, 1.8),
+    /*  5 Fire      */ (320.0, -260.0, 1.4), // 高さ、 火の粉の舞い上がり、 消えるまで
+    /*  6 Smoke     */ (170.0, -150.0, 2.6), // 昇る勢い、 浮き方、 消えるまで
     /*  7 Aurora    */ (100.0,    0.0, 2.8),
     /*  8 Hologram  */ (120.0,    0.0, 1.8),
     /*  9 Crystal   */ (340.0,    0.0, 1.4),
@@ -54,16 +54,16 @@ const MURAKUMO_MOTION: [Motion; MATERIAL_COUNT] = [
     /* 14 Lightning */ (520.0,  900.0, 0.55), // 火花の勢い、 火花の重さ、 光る長さ
     /* 15 Lava      */ (420.0,  900.0, 1.3),
     /* 16 Ice       */ (380.0, 1000.0, 1.0),
-    /* 17 Cloud     */ (100.0, -100.0, 2.0),
+    /* 17 Cloud     */ (110.0, -100.0, 2.8), // 大きさ、 浮き方、 消えるまで
     /* 18 Explosion */ BOOM_MOTION,
-    /* 19 Tornado   */ (200.0, -200.0, 1.2),
+    /* 19 Tornado   */ (420.0,  700.0, 2.6), // 回る速さ、 放り出された破片の落ち方、 消えるまで
     /* 20 Skin      */ (170.0,  -90.0, 1.6),
     /* 21 Rock      */ (400.0, 1100.0, 1.1),
     /* 22 Field     */ ( 60.0,    0.0, 1.4),
     /* 23 Slash     */ (600.0,    0.0, 0.45),
-    /* 24 Blood     */ (340.0,  700.0, 0.9),
+    /* 24 Blood     */ (340.0,  700.0, 1.8), // 飛び散る長さ、 垂れ方、 消えるまで
     /* 25 Summon    */ ( 80.0,    0.0, 1.8),
-    /* 26 Aura      */ ( 80.0,  -80.0, 1.5),
+    /* 26 Aura      */ (320.0, -200.0, 1.7), // 高さ、 光の粒の舞い上がり、 消えるまで
 ];
 
 /// 花火: speed = 開く速さ、 gravity = 星の垂れ方、 lifetime = 星が燃える時間。
@@ -73,12 +73,19 @@ const HANABI_MOTION: Motion = (520.0, 160.0, 1.5);
 const BOOM_MOTION: Motion = (520.0, 520.0, 1.5);
 /// 周りを走る電気: speed / gravity = 火花の飛び方、 lifetime = 走り終わるまで。
 const SPARK_MOTION: Motion = (420.0, 900.0, 0.8);
+const AURA_HUE: f32 = 0.58;
 
 impl FxMaterial {
     pub const BUBBLE: FxMaterial = FxMaterial::Murakumo(0);
     pub const WATER: FxMaterial = FxMaterial::Murakumo(4);
+    pub const FIRE: FxMaterial = FxMaterial::Murakumo(5);
+    pub const SMOKE: FxMaterial = FxMaterial::Murakumo(6);
     pub const LIGHTNING: FxMaterial = FxMaterial::Murakumo(14);
+    pub const CLOUD: FxMaterial = FxMaterial::Murakumo(17);
     pub const EXPLOSION: FxMaterial = FxMaterial::Murakumo(18);
+    pub const TORNADO: FxMaterial = FxMaterial::Murakumo(19);
+    pub const BLOOD: FxMaterial = FxMaterial::Murakumo(24);
+    pub const AURA: FxMaterial = FxMaterial::Murakumo(26);
 
     /// 設定パネルに並べる順。
     pub fn all() -> impl Iterator<Item = FxMaterial> {
@@ -128,7 +135,8 @@ impl FxMaterial {
     pub fn apply_motion(self, params: &mut FxParams) {
         (params.speed, params.gravity, params.lifetime) = self.motion();
         if let (Some(k), Some(slot)) = (self.shader(), self.hue_slot()) {
-            params.hue_3d = murakumo::material_params(k)[slot].default;
+            // オーラの元の色は炎と同じなので、 見分けがつく青から始める。
+            params.hue_3d = if self == Self::AURA { AURA_HUE } else { murakumo::material_params(k)[slot].default };
         }
     }
 
@@ -149,10 +157,10 @@ impl FxMaterial {
 
     /// 光を貯めて現像する見た目 (白飛びの設定が効く) か。
     pub fn shines(self) -> bool {
-        self.glows() || matches!(self, Self::Boom | Self::EXPLOSION)
+        self.glows() || matches!(self, Self::Boom | Self::EXPLOSION | Self::FIRE | Self::AURA)
     }
 
-    /// 周りがにじむ見た目 (にじみの設定が効く) か。 爆発は周りを光らせない。
+    /// 周りがにじむ見た目 (にじみの設定が効く) か。 爆発と炎は周りを光らせない。
     pub fn glows(self) -> bool {
         matches!(self, Self::Hanabi | Self::LIGHTNING | Self::Spark)
     }

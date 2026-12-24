@@ -1,7 +1,7 @@
 //! マテリアルごとの、 形と出方。
 //!
-//! murakumo の模様はどんな形にも貼れる。 ここに無い物 (炎・煙・雲など) は球の中に
-//! 描く体積の模様なので、 `fx_3d.rs` がそのまま球を撒く。
+//! murakumo の模様はどんな形にも貼れる。 ここに無い物 (炎・煙・水など) は、 `fx_3d.rs` が
+//! 専用の描き方へ回す。
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 
@@ -76,7 +76,7 @@ pub fn is_centered(material: usize) -> bool {
     figure(material).is_some_and(|f| matches!(f.shape, Shape::Card))
 }
 
-/// `(x, y)` に出す物を作る。 決めごとの無いマテリアルなら `None`。
+/// `(x, y)` に出す物を作る。 専用の描き方をするマテリアルなら `None`。
 pub fn cast(material: usize, (x, y): (f32, f32), p: &FxParams, count: usize, r: &mut Rng) -> Option<Vec<Fx3DBurst>> {
     let Figure { shape, size, stage, tint, tune } = figure(material)?;
     let mut shader_params = FxMaterial::Murakumo(material).shader_params(p.hue_3d).unwrap_or_else(|| murakumo::default_values(material));
@@ -108,7 +108,6 @@ pub fn cast(material: usize, (x, y): (f32, f32), p: &FxParams, count: usize, r: 
         rooted: true,
         rot_axis: [0.0, 1.0, 0.0],
         rot_speed: 0.0,
-        pattern_seed: 0.0,
         opacity: p.opacity_3d,
         color,
     };
@@ -207,14 +206,9 @@ mod tests {
     }
 
     #[test]
-    fn 球のまま飛ぶのは体積の模様だけ() {
+    fn 専用の描き方が無い物には形がある() {
         for k in 0..murakumo::MATERIAL_COUNT {
-            // 泡・水・稲妻・爆発は専用の描き方がある。
-            let own = [FxMaterial::BUBBLE, FxMaterial::WATER, FxMaterial::LIGHTNING, FxMaterial::EXPLOSION];
-            if own.contains(&FxMaterial::Murakumo(k)) { continue; }
-            // Fire, Smoke, Cloud, Tornado, Blood, Aura
-            let volume = [5, 6, 17, 19, 24, 26].contains(&k);
-            assert_eq!(figure(k).is_none(), volume, "{}", murakumo::MATERIAL_NAMES[k]);
+            assert_eq!(figure(k).is_none(), crate::fx_3d::OWN_DRAWN.contains(&FxMaterial::Murakumo(k)), "{}", murakumo::MATERIAL_NAMES[k]);
         }
     }
 

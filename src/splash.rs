@@ -7,10 +7,10 @@
 
 use murakumo::{Drop, Ripple};
 
-use crate::config::{FxPalette, FxParams};
+use crate::config::FxParams;
 use crate::look::{zoom, OPACITY_UNIT};
 use crate::math::{add, length, on_floor, scale, smoothstep, sub, ToWorld, Vec3, Zoom, TILT};
-use crate::palette::{linear, pick_color, vivid};
+use crate::palette::ink;
 use crate::rng::Rng;
 
 /// 同時に飛ばす粒と波紋の数。 超えたら古い方から消す。
@@ -226,10 +226,7 @@ impl SplashState {
     /// `(x, y)` で水を跳ねさせる。 `speed` は高さ、 `spread` は横への広がり、 `count` は
     /// 王冠の角としぶきの数、 `gravity` は落ちる速さ。
     pub fn launch(&mut self, x: f32, y: f32, params: &FxParams) {
-        let tint = match params.palette {
-            FxPalette::Default => WATER,
-            palette => vivid(linear(pick_color(palette, self.rng.next() as usize % 5, self.rng.unit(), 0))),
-        };
+        let tint = ink(params.palette, &mut self.rng).unwrap_or(WATER);
         let size = (params.speed / BASE_SPEED).max(0.0).sqrt();
         let source = Source { foot: zoom((x, y), params), params, tint, size };
         self.crown(&source);

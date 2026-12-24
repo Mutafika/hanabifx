@@ -2,6 +2,7 @@
 
 use crate::config::FxPalette;
 use crate::math::{scale, Vec3};
+use crate::rng::Rng;
 use sabitori::Color;
 
 /// `i` = 粒子の番号、 `t` = 全体の中の位置 (0..=1、 Rainbow の色相)、
@@ -48,6 +49,11 @@ pub fn vivid(c: Vec3) -> Vec3 {
     let gray = (c[0] + c[1] + c[2]) / 3.0;
     let boosted = c.map(|v| (gray + (v - gray) * SATURATION).max(0.0));
     scale(boosted, 1.0 / boosted.iter().copied().fold(1e-3, f32::max))
+}
+
+/// 光や煙や液体に付ける色 (linear)。 既定のパレットなら `None` (その物の元の色を使う)。
+pub fn ink(palette: FxPalette, r: &mut Rng) -> Option<Vec3> {
+    (palette != FxPalette::Default).then(|| vivid(linear(pick_color(palette, r.next() as usize % 5, r.unit(), 0))))
 }
 
 /// 色相 (0..=1)・彩度・明度から。
