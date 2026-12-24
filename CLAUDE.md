@@ -7,7 +7,7 @@ git (GitHub) は配布用。出すときだけ反映する。
 
 | module | 中身 |
 |---|---|
-| `fx` | 粒子・3D マテリアル・花火・シャボン玉・稲妻・爆発・水しぶきの動きと描画 (`src/fx_*.rs`・`src/bubble.rs`・`src/hanabi.rs`・`src/hanabi/`・`src/thunder.rs`・`src/explosion.rs`・`src/splash.rs`・`src/look.rs`・`src/figure.rs`・`src/shape.rs`・`src/math.rs`・`src/material.rs`・`src/palette.rs`・`src/rng.rs`) |
+| `fx` | 粒子・3D マテリアル・花火・シャボン玉・稲妻・爆発・水しぶきの動きと描画 (`src/fx_*.rs`・`src/bubble.rs`・`src/hanabi.rs`・`src/hanabi/`・`src/thunder.rs`・`src/thunder/`・`src/explosion.rs`・`src/splash.rs`・`src/look.rs`・`src/figure.rs`・`src/shape.rs`・`src/math.rs`・`src/material.rs`・`src/palette.rs`・`src/rng.rs`) |
 | `app` | 起動・窓・入力・メニューバー・設定ファイル (`src/main.rs`・`src/fx_input_tap.rs`・`src/status_menu.rs`・`src/permission.rs`・`src/config.rs`) |
 | `settings` | 設定パネルとプレビュー (`src/settings_ui.rs`・`src/preview.rs`) |
 | `packaging` | `.app` の組み立てとアイコン (`packaging/`・`scripts/`・`assets/`) |

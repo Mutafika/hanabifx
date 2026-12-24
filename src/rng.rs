@@ -7,6 +7,13 @@ pub struct Rng {
 }
 
 impl Rng {
+    /// 同じ組なら毎回同じ並びになる乱数。
+    pub fn seeded(a: u32, b: u32) -> Self {
+        let mut rng = Self { seed: a ^ b.wrapping_mul(0x9E37_79B1) };
+        rng.next();
+        rng
+    }
+
     pub fn next(&mut self) -> u32 {
         self.seed = self.seed.wrapping_mul(1664525).wrapping_add(1013904223);
         self.seed

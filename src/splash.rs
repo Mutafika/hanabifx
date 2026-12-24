@@ -8,16 +8,14 @@
 use murakumo::{Drop, Ripple};
 
 use crate::config::{FxPalette, FxParams};
-use crate::look::OPACITY_UNIT;
-use crate::math::{add, length, scale, smoothstep, sub, ToWorld, Vec3};
+use crate::look::{zoom, OPACITY_UNIT};
+use crate::math::{add, length, on_floor, scale, smoothstep, sub, ToWorld, Vec3, Zoom, TILT};
 use crate::palette::{linear, pick_color, vivid};
 use crate::rng::Rng;
 
 /// 同時に飛ばす粒と波紋の数。 超えたら古い方から消す。
 const MAX_NODES: usize = 6000;
 const MAX_RIPPLES: usize = 96;
-/// 見下ろす角度: 水面の奥行きが、 画面の縦にどれだけ写るか。
-const TILT: f32 = 0.34;
 /// 粒の大きさの基準になる `speed` (px/s)。 これより強いしぶきは粒も大きい。
 const BASE_SPEED: f32 = 380.0;
 
@@ -91,8 +89,8 @@ struct Node {
 
 /// 根元から先へ並んだ節。 1 つだけなら、 ばらの粒。
 struct Strand {
-    /// 着水点 (画面の論理 px)。
-    foot: (f32, f32),
+    /// 着水点 (画面の論理 px) と大きさ。
+    foot: Zoom,
     nodes: Vec<Node>,
     gravity: f32,
     age: f32,
@@ -104,18 +102,13 @@ struct Strand {
 }
 
 struct Ring {
-    foot: (f32, f32),
+    foot: Zoom,
     pos: Vec3,
     speed: f32,
     wave_px: f32,
     strength: f32,
     age: f32,
     life: f32,
-}
-
-/// 水面の上の位置を、 画面の位置にする。
-fn on_screen(foot: (f32, f32), [right, up, near]: Vec3) -> Vec3 {
-    [foot.0 + right, foot.1 - up + near * TILT, near * (1.0 - TILT)]
 }
 
 impl Strand {
@@ -157,8 +150,9 @@ impl Strand {
     }
 
     fn collect(&self, to: &ToWorld, out: &mut Vec<Drop>) {
+        let to = to.zoomed(self.foot);
         let left = 1.0 - smoothstep(FADE_FROM, 1.0, self.age / self.life);
-        let at = |i: usize| on_screen(self.foot, self.nodes[i].pos);
+        let at = |i: usize| on_floor(self.foot.around, self.nodes[i].pos);
         for (i, n) in self.nodes.iter().enumerate().filter(|(_, n)| self.age >= n.delay) {
             let here = at(i);
             let before = (i > 0 && self.nodes[i - 1].snap_px > 0.0).then(|| sub(here, at(i - 1)));
@@ -199,7 +193,7 @@ pub struct SplashState {
 
 /// 1 回のしぶきで共通の値。
 struct Source<'a> {
-    foot: (f32, f32),
+    foot: Zoom,
     params: &'a FxParams,
     tint: Vec3,
     /// 粒の大きさの倍率。
@@ -237,7 +231,7 @@ impl SplashState {
             palette => vivid(linear(pick_color(palette, self.rng.next() as usize % 5, self.rng.unit(), 0))),
         };
         let size = (params.speed / BASE_SPEED).max(0.0).sqrt();
-        let source = Source { foot: (x, y), params, tint, size };
+        let source = Source { foot: zoom((x, y), params), params, tint, size };
         self.crown(&source);
         self.spray(&source);
         self.column(&source);
@@ -392,10 +386,11 @@ impl SplashState {
         }
         ripples.extend(self.rings.iter().filter(|r| r.age >= 0.0).map(|r| {
             let u = r.age / r.life;
+            let to = to.zoomed(r.foot);
             // 広がるほど遅く、 弱く。
             let radius = r.speed * r.life * (1.0 - (1.0 - u).powi(2)) * 0.5 + r.wave_px;
             Ripple {
-                center: to.point(on_screen(r.foot, r.pos)),
+                center: to.point(on_floor(r.foot.around, r.pos)),
                 radius: radius * to.per_px,
                 wavelength: r.wave_px * (1.0 + 0.6 * u) * to.per_px,
                 strength: r.strength * (1.0 - u).powi(2),

@@ -72,7 +72,8 @@ palette = "default"   # default / mono / pastel / neon / rainbow
 # 既定: 3D の Bubble が浮かんで消える
 count = 10
 render_mode = "effects3-d"   # particles2-d / effects3-d
-material = "bubble"          # hanabi / boom / murakumo のマテリアル名
+material = "bubble"          # hanabi / boom / spark / murakumo のマテリアル名
+size_3d = 1.0                # 3D 全体の大きさ (0.3〜3.0)
 # shape = "typed"            # 2D で押した文字を散らす (打鍵内容が画面に映る)
 ```
 
@@ -88,8 +89,10 @@ default 以外にすると膜に色が乗る。
 
 `material = "lightning"` は空から落ちる稲妻。 枝分かれして 3 回またたき、 落ちた所に火花が散る。
 `count` が枝と火花の数、 `lifetime` が残る長さ。
-`material = "boom"` (`"explosion"` も同じ) は爆発。 閃光のあと火の玉が膨らみ、 煤になって煙が
-千切れていく。 `speed` が大きさ、 `count` が破片の数、 `spread` を狭めると破片が上へ飛ぶ。
+`material = "spark"` は、 その周りを電気が走る版。 幹に巻き付き、 落ちた所から床を這い、 稲妻が
+消えた後もしばらく走る。 `count` で走る数も増える。
+`material = "boom"` (`"explosion"` も同じ) は爆発。 火の玉が膨らみ、 煤になって煙が千切れていく。
+周りは光らせない。 `speed` が火の玉の大きさと破片の勢い、 `count` が破片の数、 `spread` を狭めると破片が上へ飛ぶ。
 `material = "water"` は水しぶき。 王冠の形に跳ね、 糸が千切れて玉になり、 真ん中から水柱が上がって
 波紋が広がる。 `speed` が高さ、 `spread` が横への広がり、 `count` がしぶきの数。
 
@@ -102,10 +105,12 @@ default 以外にすると膜に色が乗る。
 | その場に出る | `portal` (渦)・`summon` (魔法陣)・`grid` (光る床)・`shield` (半球のバリア)・`hologram` (立方体)・`aurora` (幕)・`dissolve` (燃える紙)・`slash` (斬撃)・`neon` (広がる輪) |
 | 球のまま撒く | `fire`・`smoke`・`cloud`・`tornado`・`blood`・`aura` |
 
+`size_3d` は、 どの見た目でも全体の大きさ。 出した所を中心に、 広がりも太さもまとめて変わる
+(設定パネルでは Size。 2D の粒の大きさは `radius`)。
 `count` は飛び散る物と生える物の数、 `hue_3d` は色相 (見た目を選び直すと本来の色に戻る)。
 
 光る物 (花火・稲妻・爆発) の白っぽさは `white_3d` (0 = 色のまま、 1 = 真っ白に飛ぶ。 既定 0.3)、
-にじみは `glow_3d` (0 = なし、 既定 1)、 全体の明るさは `opacity_3d`。 設定パネルでは
+にじみは `glow_3d` (0 = なし、 既定 1。 爆発には効かない)、 全体の明るさは `opacity_3d`。 設定パネルでは
 White / Glow / Opacity。
 昔の `material_index = <番号>` もそのまま読める (次に保存した時に名前へ書き換わる)。
 

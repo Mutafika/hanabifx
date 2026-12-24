@@ -130,7 +130,8 @@ pub struct ParamSpec {
 }
 
 /// 3D モードでだけ出す数値 param。
-const PARAM_SPECS_3D: [ParamSpec; 4] = [
+const PARAM_SPECS_3D: [ParamSpec; 5] = [
+    ParamSpec { label: "Size", field: "size", min: 0.3, max: 3.0, step: 0.1, decimals: 1 },
     ParamSpec { label: "Opacity", field: "opacity", min: 0.1, max: 3.0, step: 0.1, decimals: 1 },
     ParamSpec { label: "Hue", field: "hue", min: 0.0, max: 1.0, step: 0.05, decimals: 2 },
     ParamSpec { label: "Glow", field: "glow", min: 0.0, max: 3.0, step: 0.1, decimals: 1 },
@@ -160,7 +161,8 @@ impl ParamSpec {
     fn applies_to(&self, material: FxMaterial) -> bool {
         match self.field {
             "hue" => material.hue_slot().is_some(),
-            "glow" | "white" => material.glows(),
+            "glow" => material.glows(),
+            "white" => material.shines(),
             _ => true,
         }
     }
@@ -173,6 +175,7 @@ impl ParamSpec {
             "gravity" => p.gravity,
             "lifetime" => p.lifetime,
             "radius" => p.radius,
+            "size" => p.size_3d,
             "opacity" => p.opacity_3d,
             "hue" => p.hue_3d,
             "glow" => p.glow_3d,
@@ -196,6 +199,7 @@ impl ParamSpec {
             "gravity" => p.gravity = v,
             "lifetime" => p.lifetime = v,
             "radius" => p.radius = v,
+            "size" => p.size_3d = v,
             "opacity" => p.opacity_3d = v,
             "hue" => p.hue_3d = v,
             "glow" => p.glow_3d = v,
@@ -259,7 +263,7 @@ fn left_column(cfg: &Config, active: Trigger) -> Element {
                 .collect::<Vec<_>>(),
         ),
     )];
-    // 3D は radius を使わない (unit sphere 固定)。
+    // 粒の大きさ (radius) は 2D だけ。 3D は全体の大きさ (size) で変える。
     rows.extend(
         PARAM_SPECS
             .iter()
@@ -870,9 +874,9 @@ mod tests {
         let mut c = cfg();
         let mut out = Vec::new();
         for mode in MODE_ORDER {
-            // 3D は花火で (行数が一番多い)。
+            // 3D は稲妻で (行数が一番多い)。
             c.mouse.render_mode = mode;
-            c.mouse.material = FxMaterial::Hanabi;
+            c.mouse.material = FxMaterial::LIGHTNING;
             let built = sabitori::testing::layout(&view(&c, Trigger::Mouse), PANEL_W, PANEL_H);
             out.extend(built.hit_regions.iter().filter_map(|r| {
                 let id = r.id.clone()?;
@@ -926,12 +930,13 @@ mod tests {
             c.key.material = material;
             let built = sabitori::testing::layout(&view(&c, Trigger::Key), PANEL_W, PANEL_H);
             let ids: Vec<String> = built.hit_regions.iter().filter_map(|r| r.id.clone()).collect();
-            ["opacity", "hue", "glow", "white"].map(|f| ids.contains(&format!("p-key-{f}-inc")))
+            ["size", "opacity", "hue", "glow", "white"].map(|f| ids.contains(&format!("p-key-{f}-inc")))
         };
-        assert_eq!(rows(FxMaterial::Hanabi), [true, false, true, true]);
-        assert_eq!(rows(FxMaterial::LIGHTNING), [true, true, true, true]);
-        assert_eq!(rows(FxMaterial::Boom), [true, false, true, true]);
-        assert_eq!(rows(FxMaterial::BUBBLE), [true, false, false, false]);
+        assert_eq!(rows(FxMaterial::Hanabi), [true, true, false, true, true]);
+        assert_eq!(rows(FxMaterial::LIGHTNING), [true; 5]);
+        assert_eq!(rows(FxMaterial::Spark), [true; 5]);
+        assert_eq!(rows(FxMaterial::Boom), [true, true, false, false, true]);
+        assert_eq!(rows(FxMaterial::BUBBLE), [true, true, false, false, false]);
     }
 
     #[test]

@@ -395,11 +395,11 @@ impl MaterialScene {
             .filter(|b| b.age >= 0.0)
             .filter_map(|b| {
                 let mesh = self.renderer.get_mesh(&b.shape.key())?;
-                let world = glam::Vec3::from(to_world.point([b.pos.0, b.pos.1, b.z * WORLD_PX_PER_UNIT]));
+                let world = glam::Vec3::from(to_world.zoomed(b.zoom).point([b.pos.0, b.pos.1, b.z * WORLD_PX_PER_UNIT]));
                 // Spinning about a random axis is what sells "3D ball,
                 // not a sticker" as the procedural pattern sweeps across.
                 let rot = b.rest * glam::Quat::from_axis_angle(glam::Vec3::from(b.rot_axis), b.angle());
-                let radius = (b.radius * b.scale_curve()).max(MIN_RADIUS);
+                let radius = (b.radius * b.scale_curve() * b.zoom.size).max(MIN_RADIUS);
                 let model = glam::Mat4::from_scale_rotation_translation(glam::Vec3::splat(radius), rot, world);
                 let alpha = (b.alpha() * b.opacity).clamp(0.0, 1.0);
                 Some(murakumo::MaterialDraw {
@@ -603,6 +603,35 @@ mod tests {
         assert!(soft > sharp * 3 / 2, "光る範囲 Glow 0: {sharp} / 2: {soft}");
     }
 
+    /// `material` を出して少し進めた絵の、 描けている画素の数。
+    fn drawn(off: &mut Offscreen, p: &FxParams) -> usize {
+        let mut state = Fx3DState::default();
+        state.burst(320.0, 260.0, p);
+        for _ in 0..9 {
+            state.tick(1.0 / 60.0);
+        }
+        off.draw(&state).iter().filter(|p| p.iter().any(|c| *c > 8)).count()
+    }
+
+    #[test]
+    fn 大きさはどの見た目にも効く() {
+        let Some(mut off) = Offscreen::new() else { return };
+        for m in FxMaterial::all() {
+            let mut area = |size_3d| drawn(&mut off, &FxParams { size_3d, ..params(m) }) as f32;
+            let (small, normal) = (area(0.5), area(1.0));
+            // 稲妻は小さくしても空から来るので、 面積の差は小さい。
+            assert!(small > 0.0 && normal > small * 1.2, "{}: {small} → {normal}", m.label());
+        }
+    }
+
+    #[test]
+    fn 爆発の周りは光らない() {
+        let Some(mut off) = Offscreen::new() else { return };
+        let mut area = |m, glow_3d| drawn(&mut off, &FxParams { glow_3d, ..params(m) });
+        assert_eq!(area(FxMaterial::Boom, 3.0), area(FxMaterial::Boom, 0.0), "Glow を上げても広がらない");
+        assert!(area(FxMaterial::Spark, 3.0) > area(FxMaterial::Spark, 0.0) * 5 / 4, "稲妻はにじむ");
+    }
+
     #[test]
     fn 球と花火が同じ画面に描ける() {
         let Some(mut off) = Offscreen::new() else { return };
@@ -723,11 +752,34 @@ mod tests {
         let mut state = Fx3DState::default();
         for (material, frames) in [
             (FxMaterial::LIGHTNING, [2, 4, 8, 12, 16, 22, 28, 36]),
+            (FxMaterial::Spark, [3, 6, 10, 16, 24, 32, 42, 52]),
             (FxMaterial::Boom, [2, 5, 9, 15, 24, 38, 56, 76]),
             (FxMaterial::WATER, [3, 8, 14, 22, 32, 42, 54, 70]),
         ] {
             state.burst(640.0, 560.0, &FxParams { count: 12, spread: 360.0, ..params(material) });
             shoot(&mut off, &mut state, &material.slug(), &frames);
+        }
+    }
+
+    /// Size を変えた時の見え方。 代表だけ。
+    #[test]
+    #[ignore = "見た目の確認用 (画像を書き出すだけ)"]
+    fn 大きさ違いの見た目を書き出す() {
+        let mut off = Offscreen::sized((1280, 800), 1).expect("gpu");
+        let mut state = Fx3DState::default();
+        for (material, frame) in [
+            (FxMaterial::Hanabi, 60),
+            (FxMaterial::Boom, 15),
+            (FxMaterial::Spark, 12),
+            (FxMaterial::WATER, 22),
+            (FxMaterial::BUBBLE, 45),
+            (FxMaterial::from_slug("fire").unwrap(), 18),
+            (FxMaterial::from_slug("crystal").unwrap(), 24),
+        ] {
+            for size_3d in [0.5, 1.0, 2.0] {
+                state.burst(640.0, 560.0, &FxParams { count: 12, spread: 360.0, size_3d, ..params(material) });
+                shoot(&mut off, &mut state, &format!("size-{}-{size_3d:.1}", material.slug()), &[frame]);
+            }
         }
     }
 

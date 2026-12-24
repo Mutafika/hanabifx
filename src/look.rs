@@ -5,7 +5,7 @@
 use murakumo::Emitter;
 
 use crate::config::FxParams;
-use crate::math::scale;
+use crate::math::{scale, Zoom};
 
 /// `opacity_3d` の既定 (1.8) で明るさがちょうど 1 になる割り算。
 pub const OPACITY_UNIT: f32 = 1.8;
@@ -19,6 +19,11 @@ pub struct Look {
     pub glow: f32,
     /// 強い光が白く飛ぶ度合い (0..=1)。
     pub white: f32,
+}
+
+/// `at` に出す物の大きさ。 [`Look`] と同じく、 消えるまで持っていく。
+pub fn zoom(at: (f32, f32), params: &FxParams) -> Zoom {
+    Zoom::new(at, params.size_3d)
 }
 
 impl Look {

@@ -10,6 +10,7 @@ use sabitori::Color;
 
 use crate::config::{FxPalette, FxParams};
 use crate::fx_3d::{Fx3DBurst, WORLD_PX_PER_UNIT};
+use crate::look::zoom;
 use crate::material::FxMaterial;
 use crate::palette::pick_color;
 use crate::rng::Rng;
@@ -101,6 +102,7 @@ pub fn cast(material: usize, (x, y): (f32, f32), p: &FxParams, count: usize, r: 
         material_index: material,
         shader_params: Some(shader_params),
         radius,
+        zoom: zoom((x, y), p),
         shape,
         rest: Quat::IDENTITY,
         rooted: true,

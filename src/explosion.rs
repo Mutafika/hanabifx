@@ -1,14 +1,15 @@
-//! 爆発: 閃光 → もくもくと膨らむ火の玉 → 冷めて煙になり、 昇りながら千切れて消える。
+//! 爆発: もくもくと膨らむ火の玉 → 冷めて煙になり、 昇りながら千切れて消える。
 //! 同時に、 溶けた破片が尾を引いて飛び散る。
 //!
 //! 火の玉と煙の中身は murakumo の `BlastPass`、 破片は `EmberPass` が描く。 ここは
-//! 塊ごとの膨らみ方・冷め方と、 破片の飛び方を決める。 座標は論理 px。
+//! 塊ごとの膨らみ方・冷め方と、 破片の飛び方を決める。 光るのは火の玉と破片だけで、 周りは
+//! 光らせない (閃光もにじみも無し)。 座標は論理 px。
 
 use murakumo::{Blast, Emitter};
 
 use crate::config::{FxPalette, FxParams};
-use crate::look::{halo, Look};
-use crate::math::{add, length, mix, scale, smoothstep, ToWorld, Vec3};
+use crate::look::{zoom, Look};
+use crate::math::{add, length, mix, scale, smoothstep, ToWorld, Vec3, Zoom};
 use crate::palette::{linear, pick_color, vivid};
 use crate::rng::Rng;
 
@@ -32,12 +33,6 @@ const TEAR_FROM: f32 = 0.22;
 const THIN_FROM: f32 = 0.16;
 /// 煙が昇る速さ (半径/秒)。
 const RISE: f32 = 0.75;
-
-/// 閃光: 大きさ (火の玉の半径を 1 として)、 明るさ、 長さ (秒)。
-const FLASH_SIZE: f32 = 2.4;
-const FLASH_LIGHT: f32 = 4.0;
-const FLASH_S: f32 = 0.09;
-const FLASH_COLOR: Vec3 = [1.0, 0.84, 0.58];
 
 /// 破片の数 (`count` 1 つあたり)、 勢いのばらつき (`speed` に掛ける)、 空気抵抗、 燃える
 /// 長さ (寿命に対する比)。
@@ -88,6 +83,7 @@ struct Explosion {
     /// 破片の色 (熱い時、 冷めた時)。
     colors: [Vec3; 2],
     look: Look,
+    zoom: Zoom,
     age: f32,
     life: f32,
 }
@@ -152,18 +148,8 @@ impl Explosion {
     }
 
     fn collect(&self, to: &ToWorld, blasts: &mut Vec<Blast>, emitters: &mut Vec<Emitter>) {
+        let to = &to.zoomed(self.zoom);
         blasts.extend(self.puffs.iter().filter_map(|p| self.blast(p, to)));
-        if self.age < FLASH_S {
-            let left = 1.0 - self.age / FLASH_S;
-            emitters.extend(halo(Emitter {
-                origin: to.point(self.center),
-                age: self.age,
-                burn_s: FLASH_S,
-                head_color: scale(FLASH_COLOR, FLASH_LIGHT * self.look.gain * left * left),
-                head_width: self.radius_px * FLASH_SIZE * to.per_px,
-                ..Emitter::default()
-            }));
-        }
         emitters.extend(self.shards.iter().map(|s| self.shard(s, to)).filter(|e| !e.is_out()));
     }
 }
@@ -226,7 +212,8 @@ impl ExplosionState {
             shards,
             gravity: params.gravity,
             colors,
-            look: Look::of(params),
+            look: Look { glow: 0.0, ..Look::of(params) },
+            zoom: zoom((x, y), params),
             age: 0.0,
             life: params.lifetime,
         });
@@ -299,9 +286,13 @@ mod tests {
     }
 
     #[test]
-    fn 閃光は一瞬だけ() {
-        let flash = |s: f32| after(&params(), s).1.iter().any(|e| e.head_width > 50.0);
-        assert!(flash(0.01) && !flash(FLASH_S * 1.1));
+    fn 周りは光らない() {
+        let p = FxParams { glow_3d: 3.0, ..params() };
+        for seconds in [0.0, 0.01, 0.05, 0.2] {
+            let (_, emitters, s) = after(&p, seconds);
+            assert!(emitters.iter().all(|e| e.head_width <= SHARD_WIDTH_PX.1), "破片より大きな光は出さない");
+            assert!(s.looks().all(|l| l.glow == 0.0), "Glow を上げてもにじまない");
+        }
     }
 
     #[test]
@@ -314,7 +305,7 @@ mod tests {
 
     #[test]
     fn 破片は_spread_の範囲へ飛ぶ() {
-        let (_, emitters, _) = after(&FxParams { spread: 90.0, ..params() }, FLASH_S * 1.1);
+        let (_, emitters, _) = after(&FxParams { spread: 90.0, ..params() }, 0.1);
         for e in &emitters {
             assert!(e.velocity[1] >= e.velocity[0].abs() - 1e-2, "上へ 45 度まで {:?}", e.velocity);
         }

@@ -7,8 +7,8 @@
 use murakumo::SoapBubble;
 
 use crate::config::{FxPalette, FxParams};
-use crate::look::OPACITY_UNIT;
-use crate::math::{ToWorld, Vec3};
+use crate::look::{zoom, OPACITY_UNIT};
+use crate::math::{ToWorld, Vec3, Zoom};
 use crate::palette::{linear, pick_color};
 use crate::rng::Rng;
 
@@ -67,6 +67,7 @@ struct Bubble {
     thickness: f32,
     tint: Vec3,
     opacity: f32,
+    zoom: Zoom,
     seed: u32,
 }
 
@@ -98,6 +99,7 @@ impl Bubble {
     }
 
     fn soap(&self, to: &ToWorld) -> SoapBubble {
+        let to = to.zoomed(self.zoom);
         let grown = (self.age / GROW_S).clamp(0.0, 1.0);
         let grown = NEWBORN + (1.0 - NEWBORN) * (1.0 - (1.0 - grown).powi(3));
         let worn = (self.age / self.life).clamp(0.0, 1.0);
@@ -144,6 +146,7 @@ impl BubbleState {
                 thickness: r.range(THICKNESS_JITTER.0, THICKNESS_JITTER.1),
                 tint: tint(params.palette, i, count, r),
                 opacity: params.opacity_3d / OPACITY_UNIT,
+                zoom: zoom((x, y), params),
                 seed: r.next(),
             });
         }

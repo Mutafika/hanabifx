@@ -10,8 +10,8 @@ mod style;
 use murakumo::Emitter;
 
 use crate::config::{FxPalette, FxParams};
-use crate::look::Look;
-use crate::math::{add, hash, length, mix, scale, smoothstep, ToWorld, Vec3};
+use crate::look::{zoom, Look};
+use crate::math::{add, hash, length, mix, scale, smoothstep, ToWorld, Vec3, Zoom};
 use crate::palette::{linear, pick_color, vivid};
 use crate::rng::Rng;
 use style::{Ember, Style, COMBOS, FLORET, FLORETS, GOLD, IGNITION, ROCKET_EMBER, STYLES};
@@ -79,6 +79,7 @@ struct Shell {
     age: f32,
     opened: bool,
     params: FxParams,
+    zoom: Zoom,
     style: &'static Style,
     serial: usize,
 }
@@ -95,6 +96,7 @@ impl Shell {
 
     /// 頂点で速さが 0 になるよう減速しながら昇る光。
     fn emitter(&self, to: &ToWorld) -> Emitter {
+        let to = &to.zoomed(self.zoom);
         let gain = Look::of(&self.params).gain;
         let up = 2.0 * self.rise_px / self.rise_s;
         Emitter {
@@ -129,6 +131,8 @@ struct Star {
     /// 頭の明るさ (`look` の倍率を掛けた後)。
     head: f32,
     look: Look,
+    /// 打ち上げた所と大きさ。
+    zoom: Zoom,
     /// 頭が引く光の筋の長さ (秒)。
     streak_s: f32,
     ember: &'static Ember,
@@ -183,6 +187,7 @@ impl Star {
     }
 
     fn emitter(&self, to: &ToWorld) -> Emitter {
+        let to = &to.zoomed(self.zoom);
         let toward = |end: f32| 1.0 + (end - 1.0) * self.burnt();
         Emitter {
             origin: to.point(self.origin),
@@ -240,7 +245,9 @@ pub struct HanabiState {
 impl HanabiState {
     /// `(x, y)` から 1 発上げる。 上に余裕が無ければその場で開く。
     pub fn launch(&mut self, x: f32, y: f32, params: &FxParams) {
-        let room = (y - TOP_MARGIN_PX).clamp(0.0, RISE_PX);
+        let zoom = zoom((x, y), params);
+        // 大きい玉ほど高く昇り、 上端からも離して開く。
+        let room = (y / zoom.size - TOP_MARGIN_PX).clamp(0.0, RISE_PX);
         let rise_px = if room < MIN_RISE_PX { 0.0 } else { room };
         let mut shell = Shell {
             x,
@@ -250,6 +257,7 @@ impl HanabiState {
             age: 0.0,
             opened: false,
             params: *params,
+            zoom,
             style: &STYLES[self.fired % STYLES.len()],
             serial: self.fired,
         };
@@ -336,6 +344,7 @@ impl HanabiState {
                     change_at: p.lifetime * style.life * CHANGE_AT * self.rng.range(CHANGE_JITTER.0, CHANGE_JITTER.1),
                     head: look.gain * style.head * self.rng.range(HEAD_JITTER.0, HEAD_JITTER.1),
                     look,
+                    zoom: shell.zoom,
                     streak_s: style.streak_s,
                     ember: &style.ember,
                     shed_s: life * style.shed_until,
@@ -379,6 +388,7 @@ impl HanabiState {
                 change_at: 0.0,
                 head: parent.look.gain * FLORET.head * self.rng.range(HEAD_JITTER.0, HEAD_JITTER.1),
                 look: parent.look,
+                zoom: parent.zoom,
                 streak_s: FLORET.streak_s,
                 ember: &FLORET.ember,
                 shed_s: life * FLORET.shed_until,
@@ -455,6 +465,21 @@ mod tests {
         s.launch(500.0, y, &params());
         assert!(s.shells.is_empty() && !s.stars.is_empty());
         assert!(s.stars.iter().all(|x| x.origin == [500.0, y, 0.0]));
+    }
+
+    #[test]
+    fn 大きい玉は高く昇り_画面の上端からも離れて開く() {
+        // 画面 (論理 px) での、 開く高さ。
+        let to = ToWorld { center: (0.0, 0.0), per_px: 1.0 };
+        let apex = |y: f32, size_3d: f32| {
+            let mut s = HanabiState::default();
+            s.launch(FROM.0, y, &FxParams { size_3d, ..params() });
+            run(&mut s, RISE_S + DT);
+            -s.stars[0].emitter(&to).origin[1]
+        };
+        assert!((FROM.1 - apex(FROM.1, 1.0) - RISE_PX).abs() < 0.1);
+        assert!((FROM.1 - apex(FROM.1, 2.0) - RISE_PX * 2.0).abs() < 0.1);
+        assert!(apex(300.0, 2.0) >= TOP_MARGIN_PX * 2.0 - 0.1, "{}", apex(300.0, 2.0));
     }
 
     #[test]
@@ -549,6 +574,7 @@ mod tests {
             head: 1.0,
             streak_s: 0.0,
             look: Look::of(&FxParams::default()),
+            zoom: Zoom::new((0.0, 0.0), 1.0),
             ember: &ROCKET_EMBER,
             shed_s: 1.0,
             twinkle: false,

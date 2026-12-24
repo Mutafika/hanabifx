@@ -2,14 +2,20 @@
 //!
 //! ここが作るのは折れ線の形と明るさだけ。 まぶしい芯と周りの空気の光は murakumo の
 //! `BoltPass`、 火花は `EmberPass`、 にじみは `GlowPass` が描く。 座標は論理 px。
+//!
+//! `FxMaterial::Spark` では、 落ちた後もしばらく周りに電気が走る ([`runner`])。
+
+mod runner;
 
 use murakumo::{BoltSegment, Emitter};
 
 use crate::config::{FxPalette, FxParams};
-use crate::look::{halo, Look};
-use crate::math::{add, length, mix, scale, smoothstep, sub, ToWorld, Vec3};
+use crate::look::{halo, zoom, Look};
+use crate::material::FxMaterial;
+use crate::math::{add, length, mix, scale, smoothstep, sub, ToWorld, Vec3, Zoom};
 use crate::palette::{hsv, linear, pick_color, vivid};
 use crate::rng::Rng;
+use runner::Runner;
 
 /// 同時に光らせる数。 超えたら古い方から消す。
 const MAX_STRIKES: usize = 12;
@@ -67,6 +73,9 @@ const MOLTEN: Vec3 = [1.0, 0.62, 0.26];
 /// にじみの広さ (花火の既定を 1 として)。
 const GLOW: f32 = 1.5;
 
+/// `Spark` で、 稲妻そのものが光っている長さ (寿命に対する比)。 残りは走る火花だけ。
+const SPARK_BOLT_SHARE: f32 = 0.6;
+
 /// 稲妻の色の鮮やかさ。
 const SATURATION: f32 = 0.72;
 
@@ -91,9 +100,11 @@ struct Strike {
     foot: Vec3,
     segments: Vec<Segment>,
     sparks: Vec<Spark>,
+    runners: Vec<Runner>,
     gravity: f32,
     color: Vec3,
     look: Look,
+    zoom: Zoom,
     age: f32,
     life: f32,
 }
@@ -120,31 +131,37 @@ impl Strike {
 
     fn alive(&self) -> bool {
         let sparks = self.sparks.iter().map(|s| s.burn_s).fold(0.0, f32::max);
-        self.age < FALL_S + self.life.max(sparks)
+        let runners = self.runners.iter().map(Runner::end_s).fold(0.0, f32::max);
+        self.age < FALL_S + self.life.max(sparks).max(runners)
     }
 
     fn collect(&self, to: &ToWorld, bolts: &mut Vec<BoltSegment>, emitters: &mut Vec<Emitter>) {
+        let to = &to.zoomed(self.zoom);
         let (trunk, branch) = self.light();
         let tip = self.age / FALL_S;
         let gain = LIGHT * self.look.gain;
+        let bolt = |s: &Segment, light: f32| BoltSegment {
+            from: to.point(s.from),
+            from_width: WIDTH_PX * s.width.0 * to.per_px,
+            to: to.point(s.to),
+            to_width: WIDTH_PX * s.width.1 * to.per_px,
+            color: self.color,
+            from_light: gain * light * s.light.0,
+            to_light: gain * light * s.light.1,
+        };
         if self.age < FALL_S + self.life {
-            bolts.extend(self.segments.iter().filter(|s| s.at <= tip).map(|s| {
-                let light = gain * if s.trunk { trunk } else { branch };
-                BoltSegment {
-                    from: to.point(s.from),
-                    from_width: WIDTH_PX * s.width.0 * to.per_px,
-                    to: to.point(s.to),
-                    to_width: WIDTH_PX * s.width.1 * to.per_px,
-                    color: self.color,
-                    from_light: light * s.light.0,
-                    to_light: light * s.light.1,
-                }
-            }));
+            let reached = self.segments.iter().filter(|s| s.at <= tip);
+            bolts.extend(reached.map(|s| bolt(s, if s.trunk { trunk } else { branch })));
         }
         let since = self.age - FALL_S;
         if since < 0.0 {
             return;
         }
+        let mut running = Vec::new();
+        for runner in &self.runners {
+            runner.light_up(since, &mut running);
+        }
+        bolts.extend(running.iter().map(|s| bolt(s, 1.0)));
         emitters.extend(halo(Emitter {
             origin: to.point(self.foot),
             age: since,
@@ -185,10 +202,20 @@ impl ThunderState {
     /// `gravity` は火花の飛び方、 `lifetime` は消えるまでの長さ。
     pub fn launch(&mut self, x: f32, y: f32, params: &FxParams) {
         let r = &mut self.rng;
-        let drop = (y + OFFSCREEN_PX).clamp(REACH_PX.0, REACH_PX.1);
+        let zoom = zoom((x, y), params);
+        let drop = ((y + OFFSCREEN_PX) / zoom.size).clamp(REACH_PX.0, REACH_PX.1);
+        let from_sky = drop * zoom.size >= y;
         let foot = [x, y, 0.0];
         let top = [x + r.range(-LEAN, LEAN) * drop, y - drop, 0.0];
-        let segments = grow(r, top, foot, params);
+        let segments = grow(r, top, foot, from_sky, params);
+        let sparking = params.material == FxMaterial::Spark;
+        let life = params.lifetime * if sparking { SPARK_BOLT_SHARE } else { 1.0 };
+        let runners = if sparking {
+            let trunk: Vec<Vec3> = segments.iter().filter(|s| s.trunk).map(|s| s.from).collect();
+            runner::scatter(r, &trunk, (x, y), life, params)
+        } else {
+            Vec::new()
+        };
 
         let sparks = ((params.count.max(1) as f32 * SPARKS_PER_COUNT) as usize).min(MAX_SPARKS);
         let sparks = (0..sparks)
@@ -208,11 +235,13 @@ impl ThunderState {
             foot,
             segments,
             sparks,
+            runners,
             gravity: params.gravity,
             color,
             look: Look { glow: look.glow * GLOW, ..look },
+            zoom,
             age: 0.0,
-            life: params.lifetime,
+            life,
         });
         let over = self.strikes.len().saturating_sub(MAX_STRIKES);
         self.strikes.drain(..over);
@@ -244,13 +273,12 @@ impl ThunderState {
     }
 }
 
-/// 幹 1 本と、 そこから出る枝。
-fn grow(r: &mut Rng, top: Vec3, foot: Vec3, params: &FxParams) -> Vec<Segment> {
+/// 幹 1 本と、 そこから出る枝。 `from_sky` は幹が画面の外から来ているか。
+fn grow(r: &mut Rng, top: Vec3, foot: Vec3, from_sky: bool, params: &FxParams) -> Vec<Segment> {
     let mut out = Vec::new();
     let drop = length(sub(foot, top));
     let trunk = crack(r, top, foot, KINK);
     // 画面の途中から始まる時は、 雲から出てくるように根元を細く暗くする。
-    let from_sky = top[1] <= 0.0;
     let rise = |t: f32| if from_sky { 1.0 } else { smoothstep(0.0, 0.25, t) };
     push_path(&mut out, &trunk, (0.0, 1.0), true, |t| (rise(t), rise(t)));
 
@@ -410,6 +438,31 @@ mod tests {
         let blue = color(&FxParams { hue_3d: 0.66, ..params() });
         assert!(red[0] > red[2] * 2.0 && blue[2] > blue[0] * 2.0, "{red:?} {blue:?}");
         assert_ne!(color(&FxParams { palette: FxPalette::Neon, ..params() }), color(&params()));
+    }
+
+    #[test]
+    fn spark_は落ちた後もしばらく周りを電気が走る() {
+        let mut p = params();
+        assert!(struck(500.0, &p, 0.1).2.strikes[0].runners.is_empty(), "普通の稲妻には無い");
+        p.material = FxMaterial::Spark;
+        p.material.apply_motion(&mut p);
+        let bolt_s = FALL_S + p.lifetime * SPARK_BOLT_SHARE;
+        let moments = (1..10).map(|i| bolt_s + (p.lifetime * (1.0 - SPARK_BOLT_SHARE)) * i as f32 / 10.0);
+        let running = moments.filter(|s| !struck(500.0, &p, *s).0.is_empty()).count();
+        assert!(running >= 6, "稲妻が消えた後も走っている {running}");
+        assert!(struck(500.0, &p, 3.0).2.is_empty());
+    }
+
+    #[test]
+    fn 大きくしても押した所に落ちて_空から来る() {
+        for size_3d in [0.5, 1.0, 2.0] {
+            let (bolts, ..) = struck(400.0, &FxParams { size_3d, ..params() }, FALL_S * 1.01);
+            let hits = bolts.iter().any(|b| (b.to[0] - 400.0).abs() < 0.1 && (b.to[1] + 400.0).abs() < 0.1);
+            let top = bolts.iter().map(|b| b.from[1]).fold(f32::MIN, f32::max);
+            let width = bolts.iter().map(|b| b.from_width).fold(0.0, f32::max);
+            assert!(hits && top >= 0.0, "{size_3d}: 上端 {top}");
+            assert!((width - WIDTH_PX * size_3d).abs() < 1e-3, "太さも変わる {width}");
+        }
     }
 
     #[test]

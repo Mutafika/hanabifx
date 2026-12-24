@@ -14,11 +14,11 @@ use crate::config::{FxPalette, FxParams};
 use crate::bubble::BubbleState;
 use crate::explosion::ExplosionState;
 use crate::hanabi::HanabiState;
-use crate::look::Look;
+use crate::look::{zoom, Look};
 use crate::material::FxMaterial;
 use crate::palette::pick_color;
 use crate::figure;
-use crate::math::smoothstep;
+use crate::math::{smoothstep, Zoom};
 use crate::rng::Rng;
 use crate::shape::Shape;
 use crate::splash::SplashState;
@@ -50,6 +50,8 @@ pub struct Fx3DBurst {
     /// pass keeps scale ≈ 1 so the procedural shaders' hardcoded
     /// `sphere_radius = 1` ray-marching stays valid.
     pub radius: f32,
+    /// 出した所と大きさ。 描く時に、 位置と半径の両方へ掛ける。
+    pub zoom: Zoom,
     /// 模様を貼る形と、 はじめの向き。
     pub shape: Shape,
     pub rest: glam::Quat,
@@ -162,7 +164,7 @@ impl Fx3DState {
             FxMaterial::Hanabi => return self.hanabi.launch(x, y, params),
             FxMaterial::BUBBLE => return self.bubbles.launch(x, y, params),
             FxMaterial::WATER => return self.splashes.launch(x, y, params),
-            FxMaterial::LIGHTNING => return self.thunder.launch(x, y, params),
+            FxMaterial::LIGHTNING | FxMaterial::Spark => return self.thunder.launch(x, y, params),
             FxMaterial::Boom | FxMaterial::EXPLOSION => return self.explosions.launch(x, y, params),
             FxMaterial::Murakumo(k) => k,
         };
@@ -175,8 +177,8 @@ impl Fx3DState {
         // murakumo's procedural shaders assume the world sphere has
         // radius ~1.0 (the ray-marcher hardcodes `sphere_radius =
         // 1`). Forcing world radius = 1 keeps materials looking right
-        // — `params.radius` is ignored in 3D mode (the slider in the
-        // settings UI is informational only).
+        // — `params.radius` is 2D only; in 3D `params.size_3d` scales
+        // the whole burst when it is drawn.
         const WORLD_RADIUS: f32 = 1.0;
         let direction = std::f32::consts::FRAC_PI_2;
         let spread_rad = params.spread.to_radians();
@@ -231,6 +233,7 @@ impl Fx3DState {
                 material_index,
                 shader_params,
                 radius,
+                zoom: zoom((x, y), params),
                 shape: Shape::Ball,
                 rest: glam::Quat::IDENTITY,
                 rooted: false,
@@ -373,6 +376,7 @@ mod tests {
             FxMaterial::BUBBLE,
             FxMaterial::WATER,
             FxMaterial::LIGHTNING,
+            FxMaterial::Spark,
             FxMaterial::EXPLOSION,
             FxMaterial::Boom,
         ] {

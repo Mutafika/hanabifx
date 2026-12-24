@@ -48,6 +48,9 @@ pub struct FxParams {
     /// `material_index = <番号>` も読む (matcha の設定もこの形)。
     #[serde(default = "default_material", alias = "material_index")]
     pub material: FxMaterial,
+    /// 3D のみ: 全体の大きさ (1 = 等倍)。 出した所を中心に、 広がりも太さもまとめて変わる。
+    #[serde(default = "default_size_3d")]
+    pub size_3d: f32,
     /// 3D のみ: burst の alpha 倍率 (0.1..=3.0)。 Bubble / Cloud のような
     /// 半透明マテリアルを背景に負けないよう持ち上げる用。
     #[serde(default = "default_opacity_3d")]
@@ -85,6 +88,9 @@ fn default_radius() -> f32 {
 fn default_material() -> FxMaterial {
     FxMaterial::LIGHTNING
 }
+fn default_size_3d() -> f32 {
+    1.0
+}
 fn default_opacity_3d() -> f32 {
     1.8
 }
@@ -112,6 +118,7 @@ impl Default for FxParams {
             palette: FxPalette::default(),
             render_mode: FxRenderMode::default(),
             material: default_material(),
+            size_3d: default_size_3d(),
             opacity_3d: default_opacity_3d(),
             hue_3d: default_hue_3d(),
             glow_3d: default_glow_3d(),

@@ -15,12 +15,15 @@ pub enum FxMaterial {
     Hanabi,
     /// murakumo の `MATERIAL_NAMES` の番号。
     Murakumo(usize),
-    /// その場で起きる爆発 (`Fx3DState::burst_boom`)。
+    /// その場で起きる爆発 (`explosion.rs`)。
     Boom,
+    /// 落ちた後も周りを電気が走る稲妻 (`thunder.rs`)。
+    Spark,
 }
 
 const HANABI_NAME: &str = "Hanabi";
 const BOOM_NAME: &str = "Boom";
+const SPARK_NAME: &str = "Spark";
 /// 名前で書くようになる前の設定ファイルで Boom が使っていた番号。
 const LEGACY_BOOM_INDEX: u64 = 27;
 /// murakumo の `ParamSpec` のうち、 hanabifx の Hue スライダーで動かす物の名前。
@@ -68,6 +71,8 @@ const HANABI_MOTION: Motion = (520.0, 160.0, 1.5);
 /// 爆発: speed = 火の玉の大きさと破片の勢い、 gravity = 破片の落ち方、 lifetime = 煙が
 /// 消えるまで。
 const BOOM_MOTION: Motion = (520.0, 520.0, 1.5);
+/// 電気の走る稲妻: speed / gravity = 火花の飛び方、 lifetime = 電気が走り終わるまで。
+const SPARK_MOTION: Motion = (520.0, 900.0, 0.95);
 
 impl FxMaterial {
     pub const BUBBLE: FxMaterial = FxMaterial::Murakumo(0);
@@ -79,7 +84,7 @@ impl FxMaterial {
     pub fn all() -> impl Iterator<Item = FxMaterial> {
         std::iter::once(FxMaterial::Hanabi)
             .chain((0..MATERIAL_COUNT).map(FxMaterial::Murakumo))
-            .chain(std::iter::once(FxMaterial::Boom))
+            .chain([FxMaterial::Boom, FxMaterial::Spark])
     }
 
     /// 画面に出す名前。
@@ -88,6 +93,7 @@ impl FxMaterial {
             FxMaterial::Hanabi => HANABI_NAME,
             FxMaterial::Murakumo(k) => MATERIAL_NAMES.get(k).copied().unwrap_or("?"),
             FxMaterial::Boom => BOOM_NAME,
+            FxMaterial::Spark => SPARK_NAME,
         }
     }
 
@@ -113,34 +119,48 @@ impl FxMaterial {
             FxMaterial::Hanabi => HANABI_MOTION,
             FxMaterial::Murakumo(k) => MURAKUMO_MOTION[k],
             FxMaterial::Boom => BOOM_MOTION,
+            FxMaterial::Spark => SPARK_MOTION,
         }
     }
 
     /// 動きと色相のスライダーをこの見た目に合った値へ揃える。 count / spread /
-    /// palette は見た目と独立なので触らない。
+    /// size / palette は見た目と独立なので触らない。
     pub fn apply_motion(self, params: &mut FxParams) {
         (params.speed, params.gravity, params.lifetime) = self.motion();
-        if let (FxMaterial::Murakumo(k), Some(slot)) = (self, self.hue_slot()) {
+        if let (Some(k), Some(slot)) = (self.shader(), self.hue_slot()) {
             params.hue_3d = murakumo::material_params(k)[slot].default;
+        }
+    }
+
+    /// 色相の決め方を借りる murakumo のマテリアル。
+    fn shader(self) -> Option<usize> {
+        match self {
+            FxMaterial::Murakumo(k) => Some(k),
+            FxMaterial::Spark => FxMaterial::LIGHTNING.shader(),
+            FxMaterial::Hanabi | FxMaterial::Boom => None,
         }
     }
 
     /// Hue スライダーが動かす murakumo のパラメータ番号。 色相を持たない
     /// 見た目では `None` (行ごと出さない)。
     pub fn hue_slot(self) -> Option<usize> {
-        let FxMaterial::Murakumo(k) = self else { return None };
-        murakumo::material_params(k).iter().position(|spec| spec.name == HUE_PARAM_NAME)
+        murakumo::material_params(self.shader()?).iter().position(|spec| spec.name == HUE_PARAM_NAME)
     }
 
-    /// 光を貯めて現像する見た目 (にじみと白飛びの設定が効く) か。
+    /// 光を貯めて現像する見た目 (白飛びの設定が効く) か。
+    pub fn shines(self) -> bool {
+        self.glows() || matches!(self, Self::Boom | Self::EXPLOSION)
+    }
+
+    /// 周りがにじむ見た目 (にじみの設定が効く) か。 爆発は周りを光らせない。
     pub fn glows(self) -> bool {
-        matches!(self, Self::Hanabi | Self::Boom | Self::LIGHTNING | Self::EXPLOSION)
+        matches!(self, Self::Hanabi | Self::LIGHTNING | Self::Spark)
     }
 
     /// 1 個ぶんのシェーダのパラメータ。 色相だけを差し替えた既定値で、 色相を
     /// 持たない見た目では `None` (マテリアル共通の値を使う)。
     pub fn shader_params(self, hue: f32) -> Option<[f32; PARAMS_PER_MATERIAL]> {
-        let (FxMaterial::Murakumo(k), Some(slot)) = (self, self.hue_slot()) else { return None };
+        let (k, slot) = (self.shader()?, self.hue_slot()?);
         let mut params = murakumo::default_values(k);
         params[slot] = hue;
         Some(params)
@@ -207,7 +227,7 @@ mod tests {
         slugs.sort();
         slugs.dedup();
         assert_eq!(slugs.len(), n);
-        assert_eq!(n, MATERIAL_COUNT + 2, "murakumo 全部 + Hanabi + Boom");
+        assert_eq!(n, MATERIAL_COUNT + 3, "murakumo 全部 + Hanabi + Boom + Spark");
     }
 
     #[test]
@@ -234,6 +254,7 @@ mod tests {
     fn hue_は_murakumo_の名前で引く() {
         assert_eq!(FxMaterial::from_slug("fire").unwrap().hue_slot(), Some(6));
         assert_eq!(FxMaterial::from_slug("slash").unwrap().hue_slot(), Some(0));
+        assert_eq!(FxMaterial::Spark.hue_slot(), FxMaterial::LIGHTNING.hue_slot(), "稲妻と同じ色相");
         for name in ["bubble", "water", "smoke", "lava", "cloud", "explosion", "tornado", "hanabi", "boom"] {
             let m = FxMaterial::from_slug(name).unwrap();
             assert_eq!((m.hue_slot(), m.shader_params(0.3)), (None, None), "{name}");
