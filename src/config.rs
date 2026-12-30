@@ -145,7 +145,8 @@ pub enum FxShape {
     Star,
     Heart,
     /// Key burst 用 — 押された文字をグリフ粒子としてばら撒く。 マウスは
-    /// 文字を持たないので fallback して Disc になる。
+    /// 文字を持たないので fallback して Disc になる。 `app-store` 版では選べず、
+    /// 設定ファイルに書いても文字を読まないので Disc になる。
     Typed,
 }
 

@@ -1,6 +1,8 @@
 target/
 .DS_Store
 **/.DS_Store
+# App Store 用のプロファイル (Apple の開発者サイトから落とす)
+*.provisionprofile
 
 # sinfo (sf) の履歴と blob
 .sinfo/

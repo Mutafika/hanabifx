@@ -19,7 +19,7 @@
 	<key>CFBundleShortVersionString</key>
 	<string>@VERSION@</string>
 	<key>CFBundleVersion</key>
-	<string>@VERSION@</string>
+	<string>@BUILD@</string>
 	<!-- NSApplication.activate (設定パネルを前に出す) が 14.0 から。 -->
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
@@ -29,6 +29,9 @@
 	<true/>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<!-- 通信も暗号化もしない。 App Store に上げるたびに聞かれるのを省く。 -->
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.entertainment</string>
 </dict>

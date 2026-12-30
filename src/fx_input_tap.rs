@@ -353,8 +353,11 @@ mod platform {
     }
 
     /// keyDown から burst 用ラベルを取り出す。 変換規則は
-    /// [`label_for_char`] 側にある。
+    /// [`label_for_char`] 側にある。 `app-store` 版は、 何のキーかを読まない。
     fn typed_label(event: &NSEvent) -> Option<String> {
+        if cfg!(feature = "app-store") {
+            return None;
+        }
         let characters = event.characters()?;
         label_for_char(characters.to_string().chars().next()?)
     }
@@ -397,7 +400,7 @@ mod platform {
             const F1: u16 = 0x7A;
             let down = |code| (CGEventType::KeyDown, key(code, true));
             let got = heard(&[down(LEFT_ARROW), down(F1)]);
-            let named = |s: &str| (FxTrigger::Key, Some(s.to_string()));
+            let named = |s: &str| (FxTrigger::Key, (!cfg!(feature = "app-store")).then(|| s.to_string()));
             assert_eq!(got, [named("Left"), named("F1")]);
         }
 

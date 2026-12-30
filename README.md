@@ -32,6 +32,8 @@ cargo run --release          # fx オーバーレイだけ常駐
 cargo run --release -- --edit # 設定 GUI を出す
 cargo test                    # 粒子・設定・入力判定のユニットテスト
 scripts/bundle.sh --install   # hanabifx.app を作って ~/Applications に入れて起動
+scripts/bundle.sh --sandbox   # App Store 版と同じ条件で動かす、 確認用の別アプリを作る
+scripts/bundle.sh --appstore  # App Store に上げる hanabifx.pkg を作る
 ```
 
 常駐中はメニューバーの ✨ から「設定を開く…」「一時停止」「終了」を選べる。

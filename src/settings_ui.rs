@@ -326,7 +326,7 @@ fn pickers(p: &FxParams, active: Trigger) -> Element {
     let main_picker = match p.render_mode {
         FxRenderMode::Particles2D => section(
             "Shape",
-            pill_row(SHAPE_ORDER.into_iter().map(|s| {
+            pill_row(SHAPE_ORDER.iter().map(|&s| {
                 icon_pill(
                     &format!("p-{slug}-shape-{}", shape_slug(s)),
                     SHAPE_PILL,
@@ -535,7 +535,7 @@ fn palette_icon(palette: FxPalette) -> Element {
 
 const MODE_ORDER: [FxRenderMode; 2] = [FxRenderMode::Particles2D, FxRenderMode::Effects3D];
 
-const SHAPE_ORDER: [FxShape; 8] = [
+const SHAPE_ORDER: &[FxShape] = &[
     FxShape::Default,
     FxShape::Disc,
     FxShape::Square,
@@ -543,6 +543,7 @@ const SHAPE_ORDER: [FxShape; 8] = [
     FxShape::Triangle,
     FxShape::Star,
     FxShape::Heart,
+    #[cfg(not(feature = "app-store"))]
     FxShape::Typed,
 ];
 
@@ -640,7 +641,7 @@ pub fn handle_click(id: &str, cfg: &mut Config, active: Trigger) -> ClickEffect 
             Some(m) => p.render_mode = m,
             None => return ClickEffect::None,
         },
-        "shape" => match find_by_slug(&SHAPE_ORDER, action, shape_slug) {
+        "shape" => match find_by_slug(SHAPE_ORDER, action, shape_slug) {
             Some(s) => p.shape = s,
             None => return ClickEffect::None,
         },
@@ -774,8 +775,8 @@ mod tests {
     #[test]
     fn 全選択肢の_slug_が往復する() {
         // view が作る id を handler が必ず読めること。
-        for s in SHAPE_ORDER {
-            assert_eq!(find_by_slug(&SHAPE_ORDER, shape_slug(s), shape_slug), Some(s));
+        for &s in SHAPE_ORDER {
+            assert_eq!(find_by_slug(SHAPE_ORDER, shape_slug(s), shape_slug), Some(s));
         }
         for p in PALETTE_ORDER {
             assert_eq!(find_by_slug(&PALETTE_ORDER, palette_slug(p), palette_slug), Some(p));
