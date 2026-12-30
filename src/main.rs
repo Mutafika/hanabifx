@@ -51,9 +51,9 @@ use settings_ui::Trigger;
 use objc2::{rc::Retained, AnyThread, MainThreadMarker};
 #[cfg(target_os = "macos")]
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
-    NSApplicationActivationPolicy, NSColor, NSFloatingWindowLevel, NSImage, NSView, NSWindow,
-    NSWindowCollectionBehavior,
+    NSAccessibility, NSAccessibilityUnknownSubrole, NSAppearance, NSAppearanceCustomization,
+    NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy, NSColor,
+    NSFloatingWindowLevel, NSImage, NSView, NSWindow, NSWindowCollectionBehavior,
 };
 #[cfg(target_os = "macos")]
 use objc2_foundation::NSData;
@@ -581,6 +581,10 @@ fn configure_click_through_window(window: &winit::window::Window, level: isize) 
     let Some(ns_window) = ns_window(window) else {
         return;
     };
+    // 普通の窓に見えると、 窓を整列するアプリ (matcha など) がメニューバーの下へ動かして
+    // しまい、 演出がその分ずれる。
+    // SAFETY: AppKit の定数文字列を読むだけ。
+    ns_window.setAccessibilitySubrole(Some(unsafe { NSAccessibilityUnknownSubrole }));
     ns_window.setIgnoresMouseEvents(true);
     ns_window.setLevel(level);
     ns_window.setCollectionBehavior(OVERLAY_COLLECTION_BEHAVIOR);
