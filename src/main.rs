@@ -1,6 +1,6 @@
 //! hanabifx — press keys / clicks, get fireworks.
 //!
-//! 全画面の click-through 透明 NSWindow を 1 枚張って、 sabitori で
+//! 全画面の click-through 透明 NSWindow を画面ごとに 1 枚張って、 sabitori で
 //! 2D パーティクルと 3D マテリアル (murakumo) を描く単機能アプリ。 入力は
 //! addGlobalMonitorForEventsMatchingMask で他アプリ宛イベントもフックして
 //! burst を spawn する。
@@ -12,7 +12,7 @@
 //! `--edit` 起動か、 メニューバーの花火アイコン ([`status_menu`]) から開く。
 //!
 //! スコープ:
-//! - 単一ディスプレイ (primary)。 multi-display は未対応
+//! - 画面の数だけ fx の窓を出す ([`displays`])。 設定パネルはメイン画面だけ
 //! - 設定 GUI: +/- ボタン (drag slider 無し) で各 param を編集、 変更は
 //!   即時 fx 反映 + TOML 永続化
 
@@ -20,6 +20,7 @@ mod blaze;
 mod blood;
 mod bubble;
 mod config;
+mod displays;
 mod explosion;
 mod figure;
 mod fx_3d;
@@ -51,8 +52,8 @@ use objc2::{rc::Retained, AnyThread, MainThreadMarker};
 #[cfg(target_os = "macos")]
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
-    NSApplicationActivationPolicy, NSColor, NSFloatingWindowLevel, NSImage, NSScreen, NSView,
-    NSWindow, NSWindowCollectionBehavior,
+    NSApplicationActivationPolicy, NSColor, NSFloatingWindowLevel, NSImage, NSView, NSWindow,
+    NSWindowCollectionBehavior,
 };
 #[cfg(target_os = "macos")]
 use objc2_foundation::NSData;
@@ -83,31 +84,20 @@ const FRAME_INTERVAL_ACTIVE: std::time::Duration = std::time::Duration::from_mil
 /// 粒子が居ない間の間隔 (≈60Hz)。 どのみち描かないので刻みを緩める。
 const FRAME_INTERVAL_IDLE: std::time::Duration = std::time::Duration::from_millis(16);
 
-/// fx を描く extra window の key。
-const FX_WINDOW_KEY: &str = "fx";
+/// fx を描く extra window の key の頭。 後ろに画面の番号が付く ([`fx_window_key`])。
+const FX_WINDOW_PREFIX: &str = "fx-";
 /// 設定パネルのプレビュー枠に重ねる extra window の key。 パネル表示中だけ居る。
 const PREVIEW_WINDOW_KEY: &str = "preview";
 /// 設定パネルを出さない時の primary window の大きさ (論理 px)。
 const HIDDEN_PRIMARY_SIZE: (f32, f32) = (1.0, 1.0);
 
-/// プライマリ NSScreen の論理サイズ (top-left origin)。 NSScreen が
-/// 存在しないヘッドレス環境では 1920x1080 にフォールバック。
-#[cfg(target_os = "macos")]
-fn primary_screen_size() -> (f32, f32) {
-    let mtm = match MainThreadMarker::new() {
-        Some(m) => m,
-        None => return (1920.0, 1080.0),
-    };
-    let Some(primary) = NSScreen::screens(mtm).firstObject() else {
-        return (1920.0, 1080.0);
-    };
-    let frame = primary.frame();
-    (frame.size.width as f32, frame.size.height as f32)
+fn fx_window_key(display: usize) -> String {
+    format!("{FX_WINDOW_PREFIX}{display}")
 }
 
-#[cfg(not(target_os = "macos"))]
-fn primary_screen_size() -> (f32, f32) {
-    (1920.0, 1080.0)
+/// fx の窓の key なら、 何番目の画面の物か。
+fn fx_window_display(key: &str) -> Option<usize> {
+    key.strip_prefix(FX_WINDOW_PREFIX)?.parse().ok()
 }
 
 /// メニュー操作 1 回分の結果。
@@ -117,10 +107,10 @@ struct MenuOutcome {
 }
 
 struct HanabiFx {
-    /// 全画面 fx のプール。 入力タップと共有する。
-    fx: Arc<Mutex<fx_pool::FxPools>>,
-    /// 全画面 fx window の 3D。
-    fx_scene: fx_3d_render::SceneSlot,
+    /// 画面ごとの全画面 fx。 入力タップと、 画面の抜き差しの監視と共有する。
+    fx: Arc<Mutex<displays::Stages>>,
+    /// 全画面 fx window の 3D。 画面の番号順。
+    fx_scenes: Vec<fx_3d_render::SceneSlot>,
     /// 設定パネルのプレビュー (全画面 fx とは別のプール)。
     preview: preview::PreviewStage,
     /// プレビュー窓の 3D。 窓を閉じたら手放す。
@@ -131,24 +121,11 @@ struct HanabiFx {
     /// キー入力の許可待ち。 許可されたら監視を付け直す。
     key_access: permission::KeyAccess,
     cfg: Arc<Mutex<config::Config>>,
-    /// プライマリディスプレイの論理サイズ。 `Arc<Mutex<...>>` で共有してる
-    /// のは、 macOS のディスプレイ構成変更 (`NSApplicationDidChangeScreen-
-    /// ParametersNotification` — スリープ復帰 / モニタ抜き差し / 解像度変更)
-    /// を `register_display_change_observer` が監視して、 ここの値を生かし
-    /// たまま入れ替えるため。 起動時に 1 回だけキャプチャしてた頃は、
-    /// 復帰後に Y 反転と window 矩形がずれて花火が見当違いの位置に出る
-    /// バグになっていた。 `fx_input_tap::start` も同じ Arc を持っていて、
-    /// 各イベントで `.1` を読み直すことで Y 反転が自動追従する。
-    screen_size: Arc<Mutex<(f32, f32)>>,
     edit_mode: bool,
     active_trigger: Trigger,
     /// Primary window への参照。 set_window コールバックで埋まる。
     /// `Done` ボタンで primary を 1x1 click-through 化する時に必要。
     primary_window: Option<Arc<winit::window::Window>>,
-    /// fx extra window を AppKit の display-change observer にも見せるための
-    /// 共有スロット。 observer は `main()` で `sabitori::run_declarative`
-    /// より前に登録するので、 `set_extra_window` で後から埋める。
-    fx_window_slot: Arc<Mutex<Option<Arc<winit::window::Window>>>>,
     /// 設定パネルで「Done」 を押された後の状態。 view() を空 div に
     /// 切り替えて余計な layout コストも避ける。
     settings_hidden: bool,
@@ -243,7 +220,7 @@ impl HanabiFx {
     /// 散るので、 パネル自体に隠れる範囲は妥協してもらう前提。
     fn settings_position(&self) -> (f32, f32) {
         let (pw, ph) = settings_ui::panel_size();
-        let (sw, sh) = self.screen_size_now();
+        let (sw, sh) = self.fx.lock().map(|s| s.main_size()).unwrap_or(displays::Display::default().size);
         ((sw - pw) * 0.5, (sh - ph) * 0.5)
     }
 
@@ -260,11 +237,14 @@ impl HanabiFx {
 
     /// extra window の key に対応する 3D の置き場。
     fn scene_slot(&mut self, key: &str) -> Option<&mut fx_3d_render::SceneSlot> {
-        match key {
-            FX_WINDOW_KEY => Some(&mut self.fx_scene),
-            PREVIEW_WINDOW_KEY => Some(&mut self.preview_scene),
-            _ => None,
+        if key == PREVIEW_WINDOW_KEY {
+            return Some(&mut self.preview_scene);
         }
+        let display = fx_window_display(key)?;
+        if self.fx_scenes.len() <= display {
+            self.fx_scenes.resize_with(display + 1, Default::default);
+        }
+        self.fx_scenes.get_mut(display)
     }
 
     /// メニューバーから来た操作で状態を変える。 保存は呼び出し側
@@ -298,17 +278,6 @@ impl HanabiFx {
         self.fx.lock().map(|s| !s.is_empty()).unwrap_or(false)
     }
 
-    /// 共有された `screen_size` を 1 回読んで返すヘルパー。 lock 失敗時は
-    /// `primary_screen_size` フォールバック値 (1920x1080) を返す。 ロックは
-    /// メインスレッドからしか触られないので衝突はしないが、 poison だけは
-    /// 念のため握り潰す。
-    fn screen_size_now(&self) -> (f32, f32) {
-        match self.screen_size.lock() {
-            Ok(g) => *g,
-            Err(_) => (1920.0, 1080.0),
-        }
-    }
-
     /// 設定変更を TOML に永続化。 失敗してもログだけ吐いて続行 (起動後に
     /// 書けない理由は通常 permission / disk full 系で、 fatal にしない方が
     /// アプリとして親切)。
@@ -323,8 +292,9 @@ impl HanabiFx {
         }
     }
 
-    fn fx_overlay_view(&self) -> Element {
-        self.fx.lock().map(|s| s.view_2d()).unwrap_or_else(|_| div())
+    fn fx_overlay_view(&self, display: usize) -> Element {
+        let view = |s: std::sync::MutexGuard<'_, displays::Stages>| s.pools(display).map(|p| p.view_2d());
+        self.fx.lock().ok().and_then(view).unwrap_or_else(div)
     }
 }
 
@@ -382,9 +352,9 @@ impl DeclarativeApp for HanabiFx {
     }
 
     fn extra_windows(&self) -> Vec<ExtraWindow> {
-        let overlay = |key: &str, size, position| ExtraWindow {
-            key: key.to_string(),
+        let overlay = |key: String, size, position| ExtraWindow {
             title: format!("hanabifx-{key}"),
+            key,
             size,
             position: Some(position),
             min_size: (1.0, 1.0),
@@ -397,35 +367,42 @@ impl DeclarativeApp for HanabiFx {
             active: false,
             ..ExtraWindow::default()
         };
-        // fx: 起動時点の画面サイズ。 ディスプレイ構成が変わったら
-        // `register_display_change_observer` が `set_extra_window` で
-        // 受け取った実 window を resize する。
-        let mut windows = vec![overlay(FX_WINDOW_KEY, self.screen_size_now(), (0.0, 0.0))];
+        // fx は画面ごとに 1 枚。 並びが変わると `take_window_reconcile` を通して
+        // もう一度ここが呼ばれ、 窓が増減・移動する。
+        let displays: Vec<_> = self.fx.lock().map(|s| s.displays().collect()).unwrap_or_default();
+        let mut windows: Vec<_> =
+            displays.iter().enumerate().map(|(i, d)| overlay(fx_window_key(i), d.size, d.origin)).collect();
         if self.settings_visible() {
             let (position, size) = self.preview_window_frame();
-            windows.push(overlay(PREVIEW_WINDOW_KEY, size, position));
+            windows.push(overlay(PREVIEW_WINDOW_KEY.to_string(), size, position));
         }
         windows
     }
 
     fn take_window_reconcile(&mut self) -> bool {
+        if let Ok(mut stages) = self.fx.lock()
+            && stages.take_rearranged()
+        {
+            // 抜かれた画面の GPU 資源を手放す。
+            self.fx_scenes.truncate(stages.displays().len());
+            self.window_reconcile = true;
+        }
         std::mem::take(&mut self.window_reconcile)
     }
 
     #[cfg(target_os = "macos")]
     fn macos_configure_extra_window(&self, key: &str, window: &winit::window::Window) {
-        match key {
-            FX_WINDOW_KEY => configure_fx_window(window),
-            PREVIEW_WINDOW_KEY => configure_click_through_window(window, PREVIEW_WINDOW_LEVEL),
-            _ => {}
+        if key == PREVIEW_WINDOW_KEY {
+            configure_click_through_window(window, PREVIEW_WINDOW_LEVEL);
+        } else {
+            configure_fx_window(window);
         }
     }
 
     fn view_for(&self, key: &str, _ctx: &ViewContext) -> Element {
-        match key {
-            FX_WINDOW_KEY => self.fx_overlay_view(),
-            PREVIEW_WINDOW_KEY => self.preview.pools().view_2d(),
-            _ => div(),
+        match fx_window_display(key) {
+            Some(display) => self.fx_overlay_view(display),
+            None => self.preview.pools().view_2d(),
         }
     }
 
@@ -442,13 +419,13 @@ impl DeclarativeApp for HanabiFx {
     }
 
     fn render_extra_scene(&mut self, key: &str, ctx: &mut sabitori::SceneRenderContext) {
-        match key {
-            FX_WINDOW_KEY => {
-                let Ok(state) = self.fx.lock() else { return };
-                self.fx_scene.render(ctx, &state.d3);
-            }
-            PREVIEW_WINDOW_KEY => self.preview_scene.render(ctx, &self.preview.pools().d3),
-            _ => {}
+        let Some(display) = fx_window_display(key) else {
+            return self.preview_scene.render(ctx, &self.preview.pools().d3);
+        };
+        if let Ok(stages) = self.fx.lock()
+            && let (Some(scene), Some(pools)) = (self.fx_scenes.get_mut(display), stages.pools(display))
+        {
+            scene.render(ctx, &pools.d3);
         }
     }
 
@@ -507,17 +484,6 @@ impl DeclarativeApp for HanabiFx {
                 status_menu::set_key_access_missing(true);
                 self.key_access.wait(std::time::Instant::now());
             }
-        }
-    }
-
-    fn set_extra_window(&mut self, key: &str, window: Arc<winit::window::Window>) {
-        if key != FX_WINDOW_KEY {
-            return;
-        }
-        // poison は握り潰す — 今回のディスプレイ追従が効かないだけで、
-        // 入力や描画は止まらない。
-        if let Ok(mut slot) = self.fx_window_slot.lock() {
-            *slot = Some(window);
         }
     }
 
@@ -658,52 +624,28 @@ fn set_dock_icon(mtm: MainThreadMarker) {
     unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image)) };
 }
 
-/// `NSApplicationDidChangeScreenParametersNotification` を NSNotificationCenter
-/// に購読して、 ディスプレイ構成 (スリープ復帰 / モニタ抜き差し / 解像度
-/// 変更 / 主モニタ切替) が変わるたびに以下を行う:
-///
-/// 1. `primary_screen_size()` を再取得して共有 `screen_size` を入れ替える。
-///    入力タップの Y 反転は毎イベントこれを読むので即座に新解像度へ追従。
-/// 2. fx を描く extra window (`--edit` の有無に関係なく常に extra) を
-///    新しいサイズに resize し、 (0, 0) に再配置する。 これが無いと
-///    NSWindow は古い矩形のまま残り、 中身は描けてるのに画面外
-///    だったり位置がずれて見える。 3D の surface は winit の Resized →
-///    `on_resize_extra_scene` で作り直される。
-///
-/// primary (1x1 の駆動窓 / 設定パネル) は画面サイズに依存しないので触らない。
+/// 画面の構成 (抜き差し / 解像度 / 並び / メイン画面の切替 / スリープ復帰) が変わるたびに、
+/// `stages` の並びを今の画面に合わせる。 窓は次のフレームで
+/// [`HanabiFx::take_window_reconcile`] が組み直し、 3D の surface は winit の Resized →
+/// `on_resize_extra_scene` で作り直される。 これが無いと、 窓が古い矩形のまま残って、
+/// 花火がずれた所や画面の外に出る。
 ///
 /// observer の token は永続保持しない。 NSNotificationCenter が block を
 /// 自前で retain するので、 ローカルの `RcBlock` がスコープを抜けても
 /// AppKit 側のコピーは生き続ける。 アプリ終了まで購読し続ける想定なので、
 /// `removeObserver:` を呼ぶ手段は今は要らない。
 #[cfg(target_os = "macos")]
-fn register_display_change_observer(
-    screen_size: Arc<Mutex<(f32, f32)>>,
-    fx_window: Arc<Mutex<Option<Arc<winit::window::Window>>>>,
-) {
+fn register_display_change_observer(stages: Arc<Mutex<displays::Stages>>) {
     use block2::RcBlock;
     use objc2_app_kit::NSApplicationDidChangeScreenParametersNotification;
     use objc2_foundation::{NSNotification, NSNotificationCenter, NSOperationQueue};
     use std::ptr::NonNull;
-    use winit::dpi::{LogicalPosition, LogicalSize};
 
     let block = RcBlock::new(move |_note: NonNull<NSNotification>| {
         // mainQueue で呼ばれることを下の addObserver... で指定してるので、
         // ここはメインスレッド。 NSScreen を触っても安全。
-        let new_size = primary_screen_size();
-        if let Ok(mut g) = screen_size.lock() {
-            *g = new_size;
-        }
-        let window = match fx_window.lock() {
-            Ok(g) => g.clone(),
-            Err(_) => return,
-        };
-        if let Some(window) = window {
-            // request_inner_size の戻り値 (即時反映できた論理サイズ) は
-            // ここでは見ない — winit が後続の Resized イベントで sabitori
-            // に伝えて surface の reconfigure を走らせるのでそれに任せる。
-            let _ = window.request_inner_size(LogicalSize::new(new_size.0, new_size.1));
-            window.set_outer_position(LogicalPosition::new(0.0, 0.0));
+        if let Ok(mut stages) = stages.lock() {
+            stages.arrange(displays::connected());
         }
     });
 
@@ -762,32 +704,14 @@ fn main() {
     set_dock_visible(edit_mode);
 
     let cfg = Arc::new(Mutex::new(config::Config::load_or_create()));
-    let fx = Arc::new(Mutex::new(fx_pool::FxPools::default()));
-    // 共有 screen_size。 起動後にディスプレイ構成が変わると
-    // `register_display_change_observer` が中身を更新する。 入力タップと
-    // `HanabiFx` の view メソッド群が同じ Arc を持って毎回 lock して読む。
-    let screen_size: Arc<Mutex<(f32, f32)>> = Arc::new(Mutex::new(primary_screen_size()));
-    // fx window の共有スロット。 observer は `run_declarative` より前に
-    // 登録するので、 `set_extra_window` で後から埋まる Arc 経由で見せる。
-    let fx_window_slot: Arc<Mutex<Option<Arc<winit::window::Window>>>> =
-        Arc::new(Mutex::new(None));
-
-    // ディスプレイ構成変更 (`NSApplicationDidChangeScreenParametersNotification`)
-    // を購読して、 共有 `screen_size` を更新しつつ fx window を
-    // 新しい解像度に合わせて resize / reposition する。 これが無いと
-    // スリープ復帰 / モニタ抜き差し後に Y 反転と window 矩形が起動時の
-    // 古い値で固まり続けて、 花火が縦方向にずれる / 画面外に描かれる
-    // バグになる。
+    let fx = Arc::new(Mutex::new(displays::Stages::new(displays::connected())));
     #[cfg(target_os = "macos")]
-    register_display_change_observer(
-        screen_size.clone(),
-        fx_window_slot.clone(),
-    );
+    register_display_change_observer(fx.clone());
 
     // 入力タップ。
     let tap_fx = fx.clone();
     let tap_cfg = cfg.clone();
-    fx_input_tap::start(screen_size.clone(), move |trigger, x, y, typed_label| {
+    fx_input_tap::start(move |trigger, cursor, typed_label| {
         tap_cfg.clear_poison();
         tap_fx.clear_poison();
         let snapshot = match tap_cfg.lock() {
@@ -804,23 +728,21 @@ fn main() {
             fx_input_tap::FxTrigger::Key => snapshot.key,
         };
         if let Ok(mut s) = tap_fx.lock() {
-            s.burst(x, y, &params, typed_label.as_deref());
+            s.burst(cursor, &params, typed_label.as_deref());
         }
     });
 
     let app = HanabiFx {
         fx,
-        fx_scene: Default::default(),
+        fx_scenes: Vec::new(),
         preview: Default::default(),
         preview_scene: Default::default(),
         window_reconcile: false,
         key_access: Default::default(),
         cfg,
-        screen_size,
         edit_mode,
         active_trigger: Trigger::Mouse,
         primary_window: None,
-        fx_window_slot,
         settings_hidden: false,
         had_particles_last_frame: false,
     };
@@ -835,30 +757,27 @@ mod tests {
 
     fn app() -> HanabiFx {
         HanabiFx {
-            fx: Arc::new(Mutex::new(fx_pool::FxPools::default())),
-            fx_scene: Default::default(),
+            fx: Arc::new(Mutex::new(displays::Stages::new(Vec::new()))),
+            fx_scenes: Vec::new(),
             preview: Default::default(),
             preview_scene: Default::default(),
             window_reconcile: false,
             key_access: Default::default(),
             cfg: Arc::new(Mutex::new(config::Config::default())),
-            screen_size: Arc::new(Mutex::new((1920.0, 1080.0))),
             edit_mode: false,
             active_trigger: Trigger::Mouse,
             primary_window: None,
-            fx_window_slot: Arc::new(Mutex::new(None)),
             settings_hidden: false,
             had_particles_last_frame: false,
         }
     }
 
     fn burst(app: &HanabiFx, lifetime: f32) {
-        app.fx.lock().unwrap().d2.burst(
-            10.0,
-            10.0,
-            &FxParams { lifetime, count: 4, ..FxParams::default() },
-            None,
-        );
+        burst_with(app, &FxParams { lifetime, count: 4, ..FxParams::default() });
+    }
+
+    fn burst_with(app: &HanabiFx, params: &FxParams) {
+        app.fx.lock().unwrap().burst((10.0, 10.0), params, None);
     }
 
     #[test]
@@ -889,7 +808,8 @@ mod tests {
     #[test]
     fn _3d_burst_も_is_animating_に数える() {
         let mut a = app();
-        a.fx.lock().unwrap().d3.burst(10.0, 10.0, &FxParams { lifetime: 0.5, ..FxParams::default() });
+        let mode = config::FxRenderMode::Effects3D;
+        burst_with(&a, &FxParams { lifetime: 0.5, render_mode: mode, ..FxParams::default() });
         assert!(a.is_animating());
         assert!(!a.poll_dirty(), "動いている間は is_animating の担当");
         a.tick(1.0);
@@ -903,9 +823,28 @@ mod tests {
         let a = app();
         let extras = a.extra_windows();
         assert_eq!(extras.len(), 1);
-        assert_eq!(extras[0].key, FX_WINDOW_KEY);
+        assert_eq!(fx_window_display(&extras[0].key), Some(0));
         assert!(extras[0].scene_3d);
         assert_eq!(a.size(), HIDDEN_PRIMARY_SIZE, "primary は 1x1 の駆動用");
+    }
+
+    #[test]
+    fn fx_の窓は画面ごとに一枚で_抜き差しに付いていく() {
+        let main = displays::Display::default();
+        let sub = displays::Display { origin: (-2560.0, 0.0), size: (2560.0, 1600.0) };
+        let mut a = app();
+        a.fx.lock().unwrap().arrange(vec![main, sub]);
+        assert!(a.take_window_reconcile(), "増えたら窓を組み直す");
+        assert!(!a.take_window_reconcile(), "要求は 1 回きり");
+        let frames: Vec<_> = a.extra_windows().iter().map(|w| (w.position.unwrap(), w.size)).collect();
+        assert_eq!(frames, [(main.origin, main.size), (sub.origin, sub.size)]);
+
+        for w in a.extra_windows() {
+            assert!(a.scene_slot(&w.key).is_some());
+        }
+        a.fx.lock().unwrap().arrange(vec![main]);
+        assert!(a.take_window_reconcile(), "減っても組み直す");
+        assert_eq!((a.extra_windows().len(), a.fx_scenes.len()), (1, 1), "抜いた画面の分は手放す");
     }
 
     #[test]

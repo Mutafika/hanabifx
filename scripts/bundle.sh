@@ -3,6 +3,8 @@
 #
 #   scripts/bundle.sh            # target/release/bundle/osx/hanabifx.app を作る
 #   scripts/bundle.sh --install  # 作って ~/Applications に入れ、 起動し直す
+#   scripts/bundle.sh --sandbox  # App Store と同じサンドボックス付きの、 確認用の別アプリを作る
+#                                # (ID が違うので、 普段の設定や許可には触らない)
 #
 # なぜ .app か: 素の実行ファイルには bundle id も bundleURL も無く、
 # matcha のような「メニューバーアプリ一覧」 を作る側から見えない。 入力監視
@@ -18,16 +20,35 @@ cd "$(dirname "$0")/.."
 
 NAME="hanabifx"
 VERSION="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')"
+MODE="${1:-}"
 APP="target/release/bundle/osx/$NAME.app"
 INSTALL_DIR="$HOME/Applications"
+SIGN_OPTS=(--force --options runtime --timestamp=none)
+if [ "$MODE" = "--sandbox" ]; then
+  APP="target/release/bundle/osx/$NAME-sandbox.app"
+  SIGN_OPTS+=(--entitlements packaging/macos/sandbox.entitlements)
+fi
 
 cargo build --release
+
+# 使っていなくても、 名前が入っているだけで App Store の審査に落ちる物。
+# (winit が元。 Cargo.toml の [patch.crates-io] が外れると戻ってくる)
+PRIVATE_APIS='^ *_?(CGS(MainConnection|SetWindow)|_(helpCursor|zoom(In|Out)Cursor|windowResize|wantsKeyDownForEvent)|busyButClickableCursor)'
+if { nm -u "target/release/$NAME"; strings -a - "target/release/$NAME"; } | grep -E "$PRIVATE_APIS"; then
+  echo "error: macOS の非公開 API が入っている (上の名前)" >&2
+  exit 1
+fi
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "target/release/$NAME" "$APP/Contents/MacOS/$NAME"
-cp "assets/icon/$NAME.icns" "$APP/Contents/Resources/$NAME.icns"
+cp "assets/icon/$NAME.icns" THIRD-PARTY-LICENSES.html "$APP/Contents/Resources/"
 sed "s/@VERSION@/$VERSION/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
+if [ "$MODE" = "--sandbox" ]; then
+  plutil -replace CFBundleIdentifier -string "com.mutafika.$NAME.sandbox" "$APP/Contents/Info.plist"
+  plutil -replace CFBundleName -string "$NAME sandbox" "$APP/Contents/Info.plist"
+  plutil -replace CFBundleDisplayName -string "$NAME sandbox" "$APP/Contents/Info.plist"
+fi
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 
 pick_identity() {
@@ -39,12 +60,12 @@ pick_identity() {
   echo "-"
 }
 SIGN_ID="${SIGN_ID:-$(pick_identity)}"
-codesign --force --options runtime --timestamp=none --sign "$SIGN_ID" "$APP"
+codesign "${SIGN_OPTS[@]}" --sign "$SIGN_ID" "$APP"
 codesign --verify --strict "$APP"
 [ "$SIGN_ID" = "-" ] && echo "note: ad-hoc 署名 — 作り直すたびに入力監視の許可が外れる"
 echo "Built $APP ($VERSION)"
 
-if [ "${1:-}" = "--install" ]; then
+if [ "$MODE" = "--install" ]; then
   pkill -x "$NAME" 2>/dev/null && sleep 1 || true
   mkdir -p "$INSTALL_DIR"
   rm -rf "${INSTALL_DIR:?}/$NAME.app"

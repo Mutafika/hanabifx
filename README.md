@@ -3,7 +3,7 @@
 > 押すと花火。 macOS で キー入力 / クリックに反応して全画面に粒子が飛ぶ常駐オーバーレイ。
 
 タイピング中の画面が「無反応」 で退屈なのを直すために作った。 透明な
-全画面 NSWindow を 1 枚だけ張って、 グローバル NSEvent モニタで
+全画面 NSWindow を画面ごとに 1 枚ずつ張って、 グローバル NSEvent モニタで
 キーボード / マウス入力を拾い、 カーソル位置から sabitori 描画の粒子が
 散る。 入力は保存も送信もしない。 ただし shape を `typed` にした時だけ、
 押したキーの文字を 1 文字ずつ粒子として画面に描く (既定では off。
@@ -139,8 +139,9 @@ White / Glow / Opacity。
 
 ## ステータス
 
-v0 段階。 単一ディスプレイのみ。 2D 粒子 / 3D マテリアル / 花火 (murakumo) をトリガごとに
-選べる。 multi-display / live config reload は v0.1+ で予定。
+v0 段階。 つながっている画面すべてで動き、 演出はカーソルのある画面に出る (抜き差しにも
+付いていく)。 2D 粒子 / 3D マテリアル / 花火 (murakumo) をトリガごとに選べる。
+live config reload は v0.1+ で予定。
 
 2D 粒子は 1 個 = sabitori の Element 1 個なので、 同時表示は 512 個が上限
 (`fx_particle::PARTICLE_CAP`)。 花火の星は 4096 個 (`hanabi::MAX_STARS`) まで。

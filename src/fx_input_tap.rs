@@ -28,9 +28,6 @@
 //! immediately — see [`ClickTracker::register_left`] for the UX
 //! rationale).
 //!
-//! Caller passes the screen height (logical px, top-left-origin
-//! coordinate system) so we can flip the bottom-origin macOS cursor Y.
-//!
 //! プラットフォーム非依存の判定 ([`ClickTracker`] / [`label_for_char`]) は
 //! `platform` の外に出してあり、 macOS の event 供給が無くてもテストできる。
 
@@ -190,14 +187,13 @@ mod platform {
 
     /// 入力 1 発ぶんの通知先。 block2 は `Fn` しか受け取らないので共有参照で
     /// 持ち回す。
-    type Callback = dyn Fn(FxTrigger, f32, f32, Option<String>) + Send + Sync + 'static;
+    type Callback = dyn Fn(FxTrigger, (f32, f32), Option<String>) + Send + Sync + 'static;
 
     const CLICKS: NSEventMask = NSEventMask::LeftMouseDown.union(NSEventMask::RightMouseDown);
     const KEY_DOWN: CGEventMask = 1 << CGEventType::KeyDown.0;
 
     /// イベントを受けて演出を出す側。 クリックの監視とキーのタップで共有する。
     struct Listener {
-        screen_size: Arc<Mutex<(f32, f32)>>,
         tracker: Mutex<ClickTracker>,
         callback: Box<Callback>,
     }
@@ -281,12 +277,9 @@ mod platform {
     /// (block2 only accepts immutable closures); use interior
     /// mutability inside if you need shared state.
     ///
-    /// `screen_size` is shared state holding the *live* primary-screen
-    /// logical size (`(width, height)`). The Y-flip reads `.1` (height)
-    /// on every event, so `main.rs`'s display-change observer keeps the
-    /// flip correct after sleep/wake or a monitor reconnect. Capturing a
-    /// single `f32` at startup made particles spawn at a vertical offset
-    /// once the layout changed.
+    /// The callback gets the cursor in AppKit's global coordinates
+    /// (origin at the bottom left of the main display, y up); which
+    /// display that is, and where on it, is up to `displays::Stages`.
     ///
     /// The `Option<String>` callback arg carries the printable label
     /// for the key that fired (used by the `Typed` particle shape).
@@ -294,12 +287,11 @@ mod platform {
     /// `None`; mouse triggers always pass `None`. The label is fed
     /// straight into the burst spawner and never stored or logged —
     /// it lives on the callback's stack frame and dies with the burst.
-    pub fn start<F>(screen_size: Arc<Mutex<(f32, f32)>>, callback: F)
+    pub fn start<F>(callback: F)
     where
-        F: Fn(FxTrigger, f32, f32, Option<String>) + Send + Sync + 'static,
+        F: Fn(FxTrigger, (f32, f32), Option<String>) + Send + Sync + 'static,
     {
         let listener = Arc::new(Listener {
-            screen_size,
             tracker: Mutex::new(ClickTracker::new(double_click_interval())),
             callback: Box::new(callback),
         });
@@ -340,13 +332,9 @@ mod platform {
         /// どの経路から来た入力も、 ここで演出に変える。 イベント本体は種別
         /// (と keyDown のラベル) 以外読まずに捨てる。
         fn hear(&self, event: &NSEvent) {
-            // 画面高さは毎イベント読み直す (ディスプレイ構成変更に自動追従)。
-            // poison 時はこのイベントの burst だけ諦める。
-            let Ok(screen_h) = self.screen_size.lock().map(|g| g.1) else {
-                return;
-            };
-            let (x, y) = cursor_topleft(screen_h);
-            let fire = |trigger, label| (self.callback)(trigger, x, y, label);
+            let loc = NSEvent::mouseLocation();
+            let (x, y) = (loc.x as f32, loc.y as f32);
+            let fire = |trigger, label| (self.callback)(trigger, (x, y), label);
             match event.r#type() {
                 NSEventType::KeyDown => fire(FxTrigger::Key, typed_label(event)),
                 NSEventType::RightMouseDown => fire(FxTrigger::MouseRight, None),
@@ -362,13 +350,6 @@ mod platform {
                 _ => {}
             }
         }
-    }
-
-    /// 現在のカーソル位置を top-left 原点の論理 px で返す。 macOS は下原点
-    /// なので画面高で反転して sabitori の座標系に合わせる。
-    fn cursor_topleft(screen_h: f32) -> (f32, f32) {
-        let loc = NSEvent::mouseLocation();
-        (loc.x as f32, screen_h - loc.y as f32)
     }
 
     /// keyDown から burst 用ラベルを取り出す。 変換規則は
@@ -396,9 +377,8 @@ mod platform {
             let out = Arc::new(Mutex::new(Vec::new()));
             let sink = out.clone();
             let listener = Arc::new(Listener {
-                screen_size: Arc::new(Mutex::new((1000.0, 800.0))),
                 tracker: Mutex::new(ClickTracker::new(0.5)),
-                callback: Box::new(move |trigger, _, _, label| sink.lock().unwrap().push((trigger, label))),
+                callback: Box::new(move |trigger, _, label| sink.lock().unwrap().push((trigger, label))),
             });
             KEYS.with(|k| *k.borrow_mut() = Some(Keys { listener, tap: None }));
             for (kind, event) in events {
@@ -442,9 +422,9 @@ pub fn listen_keys() -> bool {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn start<F>(_screen_size: std::sync::Arc<std::sync::Mutex<(f32, f32)>>, _: F)
+pub fn start<F>(_: F)
 where
-    F: Fn(FxTrigger, f32, f32, Option<String>) + Send + Sync + 'static,
+    F: Fn(FxTrigger, (f32, f32), Option<String>) + Send + Sync + 'static,
 {
 }
 
