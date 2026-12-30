@@ -36,14 +36,42 @@ pub fn drain() -> Vec<MenuCommand> {
 /// メニューバーに出すアイコン (SF Symbols、 template なので明暗に自動追従)。
 #[cfg(target_os = "macos")]
 const ICON_SYMBOL: &str = "sparkles";
-#[cfg(target_os = "macos")]
-const LABEL_KEY_ACCESS: &str = "⚠️ キー入力の許可がありません…";
-#[cfg(target_os = "macos")]
-const LABEL_OPEN_SETTINGS: &str = "設定を開く…";
-#[cfg(target_os = "macos")]
-const LABEL_PAUSE: &str = "一時停止";
-#[cfg(target_os = "macos")]
-const LABEL_QUIT: &str = "hanabifx を終了";
+
+/// メニューの文言。
+struct Labels {
+    key_access: &'static str,
+    open_settings: &'static str,
+    pause: &'static str,
+    quit: &'static str,
+}
+
+/// 言語ごとの文言。 `packaging/macos/Info.plist` の `CFBundleLocalizations` と揃える。
+/// 先頭が、 どれも使えない時の言語。
+const LANGUAGES: [(&str, Labels); 2] = [
+    (
+        "en",
+        Labels {
+            key_access: "⚠️ Allow Key Press Effects…",
+            open_settings: "Settings…",
+            pause: "Pause",
+            quit: "Quit hanabifx",
+        },
+    ),
+    (
+        "ja",
+        Labels {
+            key_access: "⚠️ キー入力の許可がありません…",
+            open_settings: "設定を開く…",
+            pause: "一時停止",
+            quit: "hanabifx を終了",
+        },
+    ),
+];
+
+fn labels(language: Option<&str>) -> &'static Labels {
+    let found = LANGUAGES.iter().find(|(l, _)| Some(*l) == language);
+    &found.unwrap_or(&LANGUAGES[0]).1
+}
 
 #[cfg(target_os = "macos")]
 mod platform {
@@ -55,7 +83,7 @@ mod platform {
         NSControlStateValueOff, NSControlStateValueOn, NSImage, NSMenu, NSMenuItem, NSStatusBar,
         NSStatusItem, NSVariableStatusItemLength,
     };
-    use objc2_foundation::NSString;
+    use objc2_foundation::{NSArray, NSBundle, NSLocale, NSString};
     use std::cell::RefCell;
 
     define_class!(
@@ -132,6 +160,15 @@ mod platform {
         item
     }
 
+    /// [`LANGUAGES`] のうち、 `wanted` (使いたい順の言語) に一番合う物。
+    ///
+    /// `wanted` を渡さない版の API は .app の外 (`cargo run`) だと必ず先頭を返すので使わない。
+    fn language(wanted: &NSArray<NSString>) -> Option<String> {
+        let offered = NSArray::from_retained_slice(&LANGUAGES.map(|(l, _)| NSString::from_str(l)));
+        let best = NSBundle::preferredLocalizationsFromArray_forPreferences(&offered, Some(wanted));
+        best.firstObject().map(|l| l.to_string())
+    }
+
     /// メニューバーに花火アイコンを出す。 出したら true、 2 回目以降は何もせず
     /// false。
     pub fn install(mtm: MainThreadMarker, paused: bool) -> bool {
@@ -140,12 +177,13 @@ mod platform {
         }
         let target = MenuTarget::new(mtm);
         let menu = NSMenu::new(mtm);
+        let labels = labels(language(&NSLocale::preferredLanguages()).as_deref());
         let key_access_item =
-            menu_item(mtm, LABEL_KEY_ACCESS, sel!(grantKeyAccess:), "", &target);
+            menu_item(mtm, labels.key_access, sel!(grantKeyAccess:), "", &target);
         key_access_item.setHidden(true);
-        let open = menu_item(mtm, LABEL_OPEN_SETTINGS, sel!(openSettings:), ",", &target);
-        let pause_item = menu_item(mtm, LABEL_PAUSE, sel!(togglePause:), "", &target);
-        let quit = menu_item(mtm, LABEL_QUIT, sel!(quit:), "q", &target);
+        let open = menu_item(mtm, labels.open_settings, sel!(openSettings:), ",", &target);
+        let pause_item = menu_item(mtm, labels.pause, sel!(togglePause:), "", &target);
+        let quit = menu_item(mtm, labels.quit, sel!(quit:), "q", &target);
         menu.addItem(&key_access_item);
         menu.addItem(&open);
         menu.addItem(&pause_item);
@@ -162,7 +200,7 @@ mod platform {
                 image.setTemplate(true);
                 button.setImage(Some(&image));
             } else {
-                button.setTitle(&NSString::from_str("花火"));
+                button.setTitle(&NSString::from_str("✨"));
             }
         }
         item.setMenu(Some(&menu));
@@ -174,7 +212,7 @@ mod platform {
         true
     }
 
-    /// 「キー入力の許可がありません」 の項目を出し入れする。
+    /// キー入力の許可が無いことを知らせる項目を出し入れする。
     pub fn set_key_access_missing(missing: bool) {
         INSTALLED.with(|i| {
             if let Some(inst) = i.borrow().as_ref() {
@@ -183,7 +221,7 @@ mod platform {
         });
     }
 
-    /// 「一時停止」 のチェックを設定の enabled に合わせる。 設定パネル側の
+    /// 一時停止のチェックを設定の enabled に合わせる。 設定パネル側の
     /// トグルでも変わるので、 設定を保存するたびに呼ぶ。
     pub fn set_paused(paused: bool) {
         INSTALLED.with(|i| {
@@ -192,6 +230,23 @@ mod platform {
                 inst.pause_item.setState(state);
             }
         });
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn mac_の言語設定から_メニューの言語を選ぶ() {
+            let pick = |wanted: &[&str]| {
+                let wanted: Vec<_> = wanted.iter().map(|l| NSString::from_str(l)).collect();
+                language(&NSArray::from_retained_slice(&wanted)).unwrap()
+            };
+            assert_eq!(pick(&["ja-JP"]), "ja");
+            assert_eq!(pick(&["en-GB", "ja-JP"]), "en");
+            assert_eq!(pick(&["fr-FR", "ja-JP"]), "ja", "使える中で一番上の言語");
+            assert_eq!(pick(&["fr-FR"]), "en");
+        }
     }
 }
 
@@ -207,6 +262,33 @@ pub fn set_paused(_paused: bool) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 文言は言語に合わせ_無い言語なら英語にする() {
+        assert_eq!(labels(Some("ja")).pause, "一時停止");
+        assert_eq!(labels(Some("en")).pause, "Pause");
+        assert_eq!(labels(Some("fr")).pause, "Pause");
+        assert_eq!(labels(None).pause, "Pause");
+    }
+
+    #[test]
+    fn 英語のメニューに日本語が混ざらない() {
+        let l = labels(Some("en"));
+        for text in [l.key_access, l.open_settings, l.pause, l.quit] {
+            assert!(!text.chars().any(|c| ('\u{3040}'..='\u{9FFF}').contains(&c)), "{text}");
+        }
+    }
+
+    #[test]
+    fn 用意した言語は_info_plist_にも書いてある() {
+        let plist = include_str!("../packaging/macos/Info.plist");
+        let listed: Vec<_> = plist
+            .split_once("<key>CFBundleLocalizations</key>")
+            .and_then(|(_, rest)| rest.split_once("</array>"))
+            .map(|(array, _)| array.split("<string>").skip(1).filter_map(|s| s.split('<').next()).collect())
+            .unwrap_or_default();
+        assert_eq!(listed, LANGUAGES.map(|(l, _)| l));
+    }
 
     #[test]
     fn 積んだ操作は古い順に一度だけ取り出せる() {

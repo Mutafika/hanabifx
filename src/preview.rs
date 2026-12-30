@@ -180,15 +180,14 @@ mod tests {
 
     #[test]
     fn その場で広がる物は枠の真ん中に出す() {
-        let of = |slug: &str, render_mode| {
-            emit_at(&FxParams { render_mode, material: FxMaterial::from_slug(slug).expect(slug), ..params() })
-        };
-        for slug in ["grid", "neon", "summon", "spark", "aura", "blood"] {
-            assert_eq!(of(slug, FxRenderMode::Effects3D), EMIT_CENTERED_AT, "{slug}");
+        use FxMaterial as M;
+        let of = |material, render_mode| emit_at(&FxParams { render_mode, material, ..params() });
+        for m in [M::GRID, M::NEON, M::SUMMON, M::Spark, M::AURA, M::BLOOD] {
+            assert_eq!(of(m, FxRenderMode::Effects3D), EMIT_CENTERED_AT, "{}", m.label());
         }
-        for slug in ["glass", "crystal", "shield", "fire", "hanabi"] {
-            assert_eq!(of(slug, FxRenderMode::Effects3D), EMIT_AT, "{slug}");
+        for m in [M::GLASS, M::CRYSTAL, M::SHIELD, M::FIRE, M::Hanabi] {
+            assert_eq!(of(m, FxRenderMode::Effects3D), EMIT_AT, "{}", m.label());
         }
-        assert_eq!(of("neon", FxRenderMode::Particles2D), EMIT_AT, "2D の粒子は見た目によらない");
+        assert_eq!(of(M::NEON, FxRenderMode::Particles2D), EMIT_AT, "2D の粒子は見た目によらない");
     }
 }

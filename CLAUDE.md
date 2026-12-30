@@ -19,7 +19,7 @@ git (GitHub) は配布用。出すときだけ反映する。
 ## 確認
 
 - `cargo test` には実 GPU に描いて画素を見るテストが入っている (GPU が無ければ飛ばす)
-- App Store 版 (`--features app-store`) は `typed` が無く、何のキーかを読まない。
+- App Store 版 (`--features app-store`) は `typed` と Blood が無く、何のキーかを読まない。
   入力や形を触ったら `cargo test --features app-store` も通す
 - 3D の見た目は音ゲーの打鍵の光が手本: 叩いた瞬間に出て、0.5 秒前後で消える。長く漂う物は足さない
   (一覧と長さは `src/material.rs` の `LINEUP`、早回しは `src/look.rs` の `paced`)

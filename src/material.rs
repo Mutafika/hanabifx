@@ -98,7 +98,12 @@ impl FxMaterial {
 
     /// 設定パネルに並べる順。
     pub fn all() -> impl Iterator<Item = FxMaterial> {
-        LINEUP.iter().map(|(m, _)| *m)
+        LINEUP.iter().map(|(m, _)| *m).filter(|m| m.offered())
+    }
+
+    /// 選べるか。 血しぶきは年齢区分が上がり得るので、 `app-store` 版には出さない。
+    fn offered(self) -> bool {
+        !(cfg!(feature = "app-store") && self == Self::BLOOD)
     }
 
     /// 画面に出す名前。
@@ -281,6 +286,14 @@ mod tests {
         for (material, name) in named {
             assert_eq!(material.label(), name);
         }
+    }
+
+    #[test]
+    fn 血しぶきは_app_store_版だけ選べない() {
+        let app_store = cfg!(feature = "app-store");
+        assert_eq!(FxMaterial::all().any(|m| m == FxMaterial::BLOOD), !app_store);
+        assert_eq!(FxMaterial::from_slug("blood").is_none(), app_store);
+        assert_eq!(FxMaterial::all().count(), LINEUP.len() - app_store as usize);
     }
 
     #[test]
