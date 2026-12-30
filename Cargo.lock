@@ -1182,6 +1182,8 @@ dependencies = [
  "murakumo",
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
  "objc2-foundation 0.3.2",
  "pollster",
  "raw-window-handle",
@@ -4209,8 +4211,7 @@ checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d"
+source = "git+https://github.com/Mutafika/winit-fork?tag=v0.30.13-appstore.1#67bf04729f9d8a8b85725f867b892ca028a443a9"
 dependencies = [
  "ahash",
  "android-activity",

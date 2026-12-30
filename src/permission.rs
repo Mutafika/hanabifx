@@ -1,8 +1,11 @@
-//! キー入力の監視に要る macOS の「アクセシビリティ」 の許可。
+//! キー入力の監視に要る macOS の「入力監視」 の許可。
+//!
+//! 入力を聞くだけの許可で、 他のアプリを操作できる「アクセシビリティ」 は使わない
+//! (App Store のサンドボックスでは、 入力監視しか使えない)。
 //!
 //! クリックの監視は許可が無くても動くので、 許可が無いとキーだけが黙って
 //! 反応しない。 起動時に macOS の確認を出し ([`request`])、 許可されるまで
-//! [`KeyAccess`] で見張って、 許可されたらその場で監視を付け直す。
+//! [`KeyAccess`] で見張って、 許可されたらその場で監視を始める。
 
 use std::time::{Duration, Instant};
 
@@ -36,39 +39,24 @@ impl KeyAccess {
 #[cfg(target_os = "macos")]
 mod platform {
     use objc2_app_kit::NSWorkspace;
-    use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
+    use objc2_core_graphics::{CGPreflightListenEventAccess, CGRequestListenEventAccess};
+    use objc2_foundation::{NSString, NSURL};
 
-    /// `kAXTrustedCheckOptionPrompt` の中身。
-    const PROMPT_OPTION: &str = "AXTrustedCheckOptionPrompt";
-    /// システム設定の「プライバシーとセキュリティ → アクセシビリティ」。
+    /// システム設定の「プライバシーとセキュリティ → 入力監視」。
     const SETTINGS_URL: &str =
-        "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent";
 
-    #[link(name = "ApplicationServices", kind = "framework")]
-    unsafe extern "C" {
-        fn AXIsProcessTrusted() -> u8;
-        /// `options` は CFDictionary。 NSDictionary はそのまま渡せる
-        /// (toll-free bridging)。
-        fn AXIsProcessTrustedWithOptions(options: *const NSDictionary<NSString, NSNumber>) -> u8;
-    }
-
-    /// 許可されているか。
+    /// 許可されているか。 確認ダイアログは出ない。
     pub fn granted() -> bool {
-        // SAFETY: 引数なしで、 今の状態を返すだけ。
-        unsafe { AXIsProcessTrusted() != 0 }
+        CGPreflightListenEventAccess()
     }
 
-    /// 許可されているかを返し、 無ければ macOS の確認ダイアログを出す。
+    /// 許可されているかを返し、 まだ聞いていなければ macOS の確認ダイアログを出す。
     pub fn request() -> bool {
-        let options = NSDictionary::from_slices(
-            &[&*NSString::from_str(PROMPT_OPTION)],
-            &[&*NSNumber::new_bool(true)],
-        );
-        // SAFETY: options は呼び出しの間生きている CFDictionary 互換の辞書。
-        unsafe { AXIsProcessTrustedWithOptions(&*options) != 0 }
+        CGRequestListenEventAccess()
     }
 
-    /// システム設定のアクセシビリティの一覧を開く。
+    /// システム設定の入力監視の一覧を開く。
     pub fn open_settings() {
         if let Some(url) = NSURL::URLWithString(&NSString::from_str(SETTINGS_URL)) {
             NSWorkspace::sharedWorkspace().openURL(&url);
@@ -78,11 +66,6 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 pub use platform::{granted, open_settings, request};
-
-#[cfg(not(target_os = "macos"))]
-pub fn granted() -> bool {
-    true
-}
 
 #[cfg(not(target_os = "macos"))]
 pub fn open_settings() {}

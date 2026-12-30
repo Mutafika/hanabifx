@@ -19,8 +19,9 @@ fx 専用のプロセスに分離した。 結果として 120Hz / vsync 整列�
 
 - macOS (Apple Silicon 推奨)
 - Rust 1.88+ (edition 2024 / sabitori の rust-version に追従)
-- アクセシビリティの許可 (キー入力の監視に要る。 クリックは無くても動く)。 無ければ起動時に
-  macOS の確認が出て、 許可するまで ✨ メニューにも表示される。 許可したら再起動なしで効く
+- 「入力監視」 の許可 (キー入力を聞くのに要る。 クリックは無くても動く)。 無ければ起動時に
+  macOS の確認が出て、 許可するまで ✨ メニューにも表示される。 他のアプリを操作できる
+  「アクセシビリティ」 の許可は使わない (前の版で付けた許可は外してよい)
 
 ## ビルド & 起動
 
@@ -38,7 +39,7 @@ scripts/bundle.sh --install   # hanabifx.app を作って ~/Applications に入�
 設定画面は左に数値、 右にプレビューと見た目の選択 (形 / マテリアル / パレット)。
 プレビュー枠では選んでいるタブの設定で花火が繰り返し上がり、 値を変えると
 その場で上げ直す (枠のクリックでも上げ直す)。 3D のマテリアルもそのまま映る。
-`.app` で使う場合、 アクセシビリティの許可は hanabifx.app 自身に付ける
+`.app` で使う場合、 入力監視の許可は hanabifx.app 自身に付ける
 (`cargo run` で動かした時はターミナル側に付く)。
 
 初回起動時に `~/Library/Application Support/hanabifx/config.toml` がデフォルト値で書き出される。
@@ -129,7 +130,8 @@ White / Glow / Opacity。
 
 - [sabitori](https://github.com/Mutafika/sabitori) `v0.67.0` — wgpu の declarative UI ランタイム
   (tag 固定。 branch 追従だと上流の破壊的変更が `cargo update` で降ってくるため)
-- [winit](https://github.com/rust-windowing/winit) 0.30 / [wgpu](https://github.com/gfx-rs/wgpu) 30 — ウィンドウとレンダラ
+- [winit](https://github.com/rust-windowing/winit) 0.30 (macOS の非公開 API を外した
+  [winit-fork](https://github.com/Mutafika/winit-fork) を使う) / [wgpu](https://github.com/gfx-rs/wgpu) 30 — ウィンドウとレンダラ
 - [objc2](https://github.com/madsmtm/objc2) 0.6 / objc2-app-kit 0.3 — NSEvent / NSWindow への型付きブリッジ
 
 配布物の帰属は [THIRD-PARTY-LICENSES.html](./THIRD-PARTY-LICENSES.html) (macOS ターゲットの

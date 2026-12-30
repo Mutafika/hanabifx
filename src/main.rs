@@ -503,7 +503,7 @@ impl DeclarativeApp for HanabiFx {
         #[cfg(target_os = "macos")]
         if let Some(mtm) = MainThreadMarker::new() {
             let paused = self.cfg.lock().map(|c| !c.enabled).unwrap_or(false);
-            if status_menu::install(mtm, paused) && !permission::request() {
+            if status_menu::install(mtm, paused) && !(permission::request() && fx_input_tap::listen_keys()) {
                 status_menu::set_key_access_missing(true);
                 self.key_access.wait(std::time::Instant::now());
             }
@@ -542,8 +542,7 @@ impl DeclarativeApp for HanabiFx {
         // メニューバーの操作はここで拾う (待機中も 16ms 刻みで呼ばれる)。
         let mut redraw = false;
         let mut config_changed = false;
-        if self.key_access.poll(std::time::Instant::now(), permission::granted) {
-            fx_input_tap::reinstall_global();
+        if self.key_access.poll(std::time::Instant::now(), fx_input_tap::listen_keys) {
             status_menu::set_key_access_missing(false);
         }
         for cmd in status_menu::drain() {

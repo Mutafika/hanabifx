@@ -23,6 +23,7 @@ objc2-foundation = { version = "0.3", features = [
     "block2",
 ] }
 objc2-app-kit = { version = "0.3", features = [
+    "objc2-core-graphics",
     "NSAppearance",
     "NSApplication",
     "NSColor",
@@ -33,6 +34,10 @@ objc2-app-kit = { version = "0.3", features = [
     "NSWindow",
     "block2",
 ] }
+# キー入力を聞くだけのイベントタップ (fx_input_tap)。 CGRemoteOperation はテストで
+# イベントを作るのに使う (dev-dependencies に分けると、 依存が二重にビルドされる)。
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGEvent", "CGEventTypes", "CGRemoteOperation"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFMachPort", "CFRunLoop"] }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 dirs = "6"
@@ -50,3 +55,8 @@ pollster = "0.4"
 
 [profile.release]
 strip = "symbols"
+
+# winit 0.30.13 から macOS の非公開 API を外した版。 名前が入っているだけで App Store の
+# 審査に落ちる。 本家で直ったら (rust-windowing/winit#4842) 外す。
+[patch.crates-io]
+winit = { git = "https://github.com/Mutafika/winit-fork", tag = "v0.30.13-appstore.1" }

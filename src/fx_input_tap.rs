@@ -1,23 +1,25 @@
-//! Global + Local NSEvent monitor for keyDown / leftMouseDown /
-//! rightMouseDown plus a software double-click detector.
+//! Sources of input events: clicks through NSEvent monitors, keys
+//! through a listen-only event tap, plus a software double-click
+//! detector.
 //!
-//! `NSEvent.addGlobalMonitorForEventsMatchingMask:` fires for events
-//! delivered to *other* apps, not to our own process — covers the
-//! normal case where the fx overlay is click-through and inputs go
-//! to whichever app the user is using. Inside the handler we keep only
-//! the event kind, the live cursor location from `[NSEvent mouseLocation]`
-//! and, for keyDown, the first typed character (for the opt-in `Typed`
-//! shape). Nothing is stored, logged or sent.
+//! **Clicks**: `NSEvent.addGlobalMonitorForEventsMatchingMask:` fires
+//! for events delivered to *other* apps — the normal case, where the fx
+//! overlay is click-through. `addLocalMonitorForEventsMatchingMask:`
+//! covers the opposite case: with the settings panel open, clicks land
+//! on us and would otherwise skip the fx burst path. The local handler
+//! returns the event unchanged (no swallowing) so sabitori still routes
+//! it to its own UI. Neither needs a permission.
 //!
-//! `addLocalMonitorForEventsMatchingMask:` covers the *opposite*
-//! case: events that come to hanabifx itself. This matters when
-//! `--edit` mode (Settings GUI) is open — the settings panel is a
-//! normal NSWindow that takes clicks, which means those clicks land
-//! on us instead of going through to other apps. Without the local
-//! monitor they would silently skip the fx burst path and the user
-//! would lose the live preview of their tweaks. The local handler
-//! returns the event unchanged (no swallowing) so sabitori still
-//! routes the click to its own UI.
+//! **Keys**: a `CGEventTap` in listen-only mode ([`listen_keys`]). It
+//! needs the Input Monitoring permission, which works inside the App
+//! Sandbox; the NSEvent global monitor would need Accessibility, which
+//! does not. The tap sees keys for every app including ourselves, so the
+//! local monitor handles keys only while there is no tap.
+//!
+//! Inside the handlers we keep only the event kind, the live cursor
+//! location from `[NSEvent mouseLocation]` and, for keyDown, the first
+//! typed character (for the opt-in `Typed` shape). Nothing is stored,
+//! logged or sent.
 //!
 //! Double-click is detected in software by [`ClickTracker`]: two
 //! left-clicks within `[NSEvent doubleClickInterval]` and within
@@ -171,54 +173,108 @@ fn label_for_char(c: char) -> Option<String> {
 #[cfg(target_os = "macos")]
 mod platform {
     use std::cell::RefCell;
-    use std::ptr::NonNull;
+    use std::ffi::c_void;
+    use std::ptr::{null_mut, NonNull};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
     use block2::RcBlock;
-    use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
     use objc2_app_kit::{NSEvent, NSEventMask, NSEventType};
+    use objc2_core_foundation::{kCFRunLoopCommonModes, CFMachPort, CFRetained, CFRunLoop};
+    use objc2_core_graphics::{
+        CGEvent, CGEventMask, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
+    };
 
     use super::{label_for_char, ClickTracker, FxTrigger};
+    use crate::permission;
 
     /// 入力 1 発ぶんの通知先。 block2 は `Fn` しか受け取らないので共有参照で
     /// 持ち回す。
     type Callback = dyn Fn(FxTrigger, f32, f32, Option<String>) + Send + Sync + 'static;
 
-    const MASK: NSEventMask = NSEventMask::LeftMouseDown
-        .union(NSEventMask::RightMouseDown)
-        .union(NSEventMask::KeyDown);
+    const CLICKS: NSEventMask = NSEventMask::LeftMouseDown.union(NSEventMask::RightMouseDown);
+    const KEY_DOWN: CGEventMask = 1 << CGEventType::KeyDown.0;
 
-    /// 他のアプリ宛てのイベントの監視。 付け直せるように block ごと持つ。
-    struct GlobalMonitor {
-        block: RcBlock<dyn Fn(NonNull<NSEvent>)>,
-        token: Option<Retained<AnyObject>>,
+    /// イベントを受けて演出を出す側。 クリックの監視とキーのタップで共有する。
+    struct Listener {
+        screen_size: Arc<Mutex<(f32, f32)>>,
+        tracker: Mutex<ClickTracker>,
+        callback: Box<Callback>,
     }
 
-    impl GlobalMonitor {
-        fn install(&mut self) {
-            if let Some(token) = self.token.take() {
-                // SAFETY: token は下の add が返したもの。 外すのは一度だけ。
-                unsafe { NSEvent::removeMonitor(&token) };
-            }
-            self.token = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(MASK, &self.block);
-        }
+    /// キー入力のタップ。
+    struct Keys {
+        listener: Arc<Listener>,
+        tap: Option<CFRetained<CFMachPort>>,
     }
 
     thread_local! {
-        /// main thread だけが触る。
-        static GLOBAL: RefCell<Option<GlobalMonitor>> = const { RefCell::new(None) };
+        /// main thread だけが触る (タップも main の run loop で動く)。
+        static KEYS: RefCell<Option<Keys>> = const { RefCell::new(None) };
     }
 
-    /// 他のアプリ宛ての監視を付け直す。 アクセシビリティの許可が無い時に
-    /// 付けた監視には、 後から許可されてもキー入力が届かないため。
-    pub fn reinstall_global() {
-        GLOBAL.with(|g| {
-            if let Some(monitor) = g.borrow_mut().as_mut() {
-                monitor.install();
+    fn keys_tapped() -> bool {
+        KEYS.with(|k| k.borrow().as_ref().is_some_and(|k| k.tap.is_some()))
+    }
+
+    /// 入力監視の許可があればキー入力を聞き始め、 聞けているかを返す。 許可が無ければ
+    /// 何もしない (タップを作ろうとするだけで macOS の確認が出るため)。
+    pub fn listen_keys() -> bool {
+        KEYS.with(|k| {
+            let mut slot = k.borrow_mut();
+            let Some(keys) = slot.as_mut() else { return false };
+            if keys.tap.is_none() && permission::granted() {
+                keys.tap = tap_keys();
+            }
+            keys.tap.is_some()
+        })
+    }
+
+    fn tap_keys() -> Option<CFRetained<CFMachPort>> {
+        // SAFETY: on_key は user_info を読まないので null でよい。
+        let tap = unsafe {
+            CGEvent::tap_create(
+                CGEventTapLocation::SessionEventTap,
+                CGEventTapPlacement::TailAppendEventTap,
+                CGEventTapOptions::ListenOnly,
+                KEY_DOWN,
+                Some(on_key),
+                null_mut(),
+            )
+        }?;
+        let source = CFMachPort::new_run_loop_source(None, Some(&tap), 0)?;
+        // SAFETY: CoreFoundation の定数を読むだけ。
+        CFRunLoop::main()?.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
+        Some(tap)
+    }
+
+    /// タップの通知先。 聞くだけのタップなので、 返す値は使われない。
+    unsafe extern "C-unwind" fn on_key(
+        _proxy: CGEventTapProxy,
+        kind: CGEventType,
+        event: NonNull<CGEvent>,
+        _user_info: *mut c_void,
+    ) -> *mut CGEvent {
+        KEYS.with(|k| {
+            let keys = k.borrow();
+            let Some(keys) = keys.as_ref() else { return };
+            match kind {
+                // 処理が遅れると macOS がタップを止めるので、 すぐ再開する。
+                CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput => {
+                    if let Some(tap) = &keys.tap {
+                        CGEvent::tap_enable(tap, true);
+                    }
+                }
+                CGEventType::KeyDown => {
+                    // SAFETY: 通知の間、 イベントは生きている。
+                    if let Some(event) = NSEvent::eventWithCGEvent(unsafe { event.as_ref() }) {
+                        keys.listener.hear(&event);
+                    }
+                }
+                _ => {}
             }
         });
+        event.as_ptr()
     }
 
     /// Register a system-wide event observer. `callback` must be `Fn`
@@ -242,76 +298,69 @@ mod platform {
     where
         F: Fn(FxTrigger, f32, f32, Option<String>) + Send + Sync + 'static,
     {
-        let tracker = Arc::new(Mutex::new(ClickTracker::new(double_click_interval())));
-        let callback: Arc<Callback> = Arc::new(callback);
+        let listener = Arc::new(Listener {
+            screen_size,
+            tracker: Mutex::new(ClickTracker::new(double_click_interval())),
+            callback: Box::new(callback),
+        });
+        KEYS.with(|k| *k.borrow_mut() = Some(Keys { listener: listener.clone(), tap: None }));
 
-        let global_block = {
-            let tracker = tracker.clone();
-            let callback = callback.clone();
-            let screen_size = screen_size.clone();
+        let to_others = {
+            let listener = listener.clone();
             RcBlock::new(move |event: NonNull<NSEvent>| {
                 // SAFETY: AppKit は生きた NSEvent を渡す。 参照はブロックの
                 // 呼び出し中だけ使う。
-                dispatch(unsafe { event.as_ref() }, &screen_size, &tracker, &*callback);
+                listener.hear(unsafe { event.as_ref() });
             })
         };
-        let local_block = {
-            let tracker = tracker.clone();
-            let callback = callback.clone();
-            let screen_size = screen_size.clone();
-            RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
-                // SAFETY: 同上。
-                dispatch(unsafe { event.as_ref() }, &screen_size, &tracker, &*callback);
-                // イベントは握り潰さずそのまま返す。 返さないと設定パネルが
-                // どの入力にも反応しなくなる。
-                event.as_ptr()
-            })
-        };
-
-        let mut global = GlobalMonitor { block: global_block, token: None };
-        global.install();
-        GLOBAL.with(|g| *g.borrow_mut() = Some(global));
+        let to_us = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+            // SAFETY: 同上。
+            let e = unsafe { event.as_ref() };
+            // 自分宛てのキーはタップにも届くので、 二重に出さない。
+            if e.r#type() != NSEventType::KeyDown || !keys_tapped() {
+                listener.hear(e);
+            }
+            // イベントは握り潰さずそのまま返す。 返さないと設定パネルが
+            // どの入力にも反応しなくなる。
+            event.as_ptr()
+        });
         // AppKit copies + retains the block when the monitor is
         // installed, so our `RcBlock` can drop at end of scope without
         // invalidating the registration. 返ってくる token も同様で、
         // 解除する気が無い (プロセス寿命 = 監視寿命) ので捨ててよい。
+        let _global_token = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(CLICKS, &to_others);
         // SAFETY: ブロックは有効な NSEvent ポインタ (受け取ったものそのもの)
         // を返す。
-        let _local_token =
-            unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(MASK, &local_block) };
+        let _local_token = unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(CLICKS.union(NSEventMask::KeyDown), &to_us)
+        };
     }
 
-    /// global / local 両方の監視から呼ばれる共通処理。 イベント本体は種別
-    /// (と keyDown のラベル) 以外読まずに捨てる。
-    fn dispatch(
-        event: &NSEvent,
-        screen_size: &Mutex<(f32, f32)>,
-        tracker: &Mutex<ClickTracker>,
-        callback: &Callback,
-    ) {
-        // 画面高さは毎イベント読み直す (ディスプレイ構成変更に自動追従)。
-        // poison 時はこのイベントの burst だけ諦める。 local monitor は
-        // 呼び出し側でイベントを返すので入力自体は止まらない。
-        let Ok(screen_h) = screen_size.lock().map(|g| g.1) else {
-            return;
-        };
-        let (x, y) = cursor_topleft(screen_h);
-        match event.r#type() {
-            NSEventType::KeyDown => callback(FxTrigger::Key, x, y, typed_label(event)),
-            NSEventType::RightMouseDown => callback(FxTrigger::MouseRight, x, y, None),
-            NSEventType::LeftMouseDown => {
-                // 単発 burst は常に先に出す (待つと全クリックが遅れる)。
-                callback(FxTrigger::Mouse, x, y, None);
-                let Ok(mut tracker) = tracker.lock() else {
-                    return;
-                };
-                let is_double = tracker.register_left(Instant::now(), x, y);
-                drop(tracker);
-                if is_double {
-                    callback(FxTrigger::MouseDouble, x, y, None);
+    impl Listener {
+        /// どの経路から来た入力も、 ここで演出に変える。 イベント本体は種別
+        /// (と keyDown のラベル) 以外読まずに捨てる。
+        fn hear(&self, event: &NSEvent) {
+            // 画面高さは毎イベント読み直す (ディスプレイ構成変更に自動追従)。
+            // poison 時はこのイベントの burst だけ諦める。
+            let Ok(screen_h) = self.screen_size.lock().map(|g| g.1) else {
+                return;
+            };
+            let (x, y) = cursor_topleft(screen_h);
+            let fire = |trigger, label| (self.callback)(trigger, x, y, label);
+            match event.r#type() {
+                NSEventType::KeyDown => fire(FxTrigger::Key, typed_label(event)),
+                NSEventType::RightMouseDown => fire(FxTrigger::MouseRight, None),
+                NSEventType::LeftMouseDown => {
+                    // 単発 burst は常に先に出す (待つと全クリックが遅れる)。
+                    fire(FxTrigger::Mouse, None);
+                    let is_double =
+                        self.tracker.lock().is_ok_and(|mut t| t.register_left(Instant::now(), x, y));
+                    if is_double {
+                        fire(FxTrigger::MouseDouble, None);
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
 
@@ -332,13 +381,65 @@ mod platform {
     fn double_click_interval() -> f32 {
         NSEvent::doubleClickInterval() as f32
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// 送らずに作っただけのイベント。 実際の入力には混ざらない。
+        fn key(code: u16, down: bool) -> CFRetained<CGEvent> {
+            CGEvent::new_keyboard_event(None, code, down).expect("event")
+        }
+
+        /// タップに `events` が届いた時に出る演出。
+        fn heard(events: &[(CGEventType, CFRetained<CGEvent>)]) -> Vec<(FxTrigger, Option<String>)> {
+            let out = Arc::new(Mutex::new(Vec::new()));
+            let sink = out.clone();
+            let listener = Arc::new(Listener {
+                screen_size: Arc::new(Mutex::new((1000.0, 800.0))),
+                tracker: Mutex::new(ClickTracker::new(0.5)),
+                callback: Box::new(move |trigger, _, _, label| sink.lock().unwrap().push((trigger, label))),
+            });
+            KEYS.with(|k| *k.borrow_mut() = Some(Keys { listener, tap: None }));
+            for (kind, event) in events {
+                let ptr = NonNull::from(&**event);
+                // SAFETY: event はこの呼び出しの間生きている。
+                let back = unsafe { on_key(null_mut(), *kind, ptr, null_mut()) };
+                assert_eq!(back, ptr.as_ptr(), "受け取った物をそのまま返す");
+            }
+            KEYS.with(|k| *k.borrow_mut() = None);
+            Arc::into_inner(out).unwrap().into_inner().unwrap()
+        }
+
+        #[test]
+        fn タップに届いたキーで演出が出る() {
+            const LEFT_ARROW: u16 = 0x7B;
+            const F1: u16 = 0x7A;
+            let down = |code| (CGEventType::KeyDown, key(code, true));
+            let got = heard(&[down(LEFT_ARROW), down(F1)]);
+            let named = |s: &str| (FxTrigger::Key, Some(s.to_string()));
+            assert_eq!(got, [named("Left"), named("F1")]);
+        }
+
+        #[test]
+        fn キーを離した時や_タップが止められた時は何も出ない() {
+            assert!(heard(&[
+                (CGEventType::KeyUp, key(0, false)),
+                (CGEventType::TapDisabledByTimeout, key(0, true)),
+                (CGEventType::TapDisabledByUserInput, key(0, true)),
+            ])
+            .is_empty());
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
-pub use platform::{reinstall_global, start};
+pub use platform::{listen_keys, start};
 
 #[cfg(not(target_os = "macos"))]
-pub fn reinstall_global() {}
+pub fn listen_keys() -> bool {
+    true
+}
 
 #[cfg(not(target_os = "macos"))]
 pub fn start<F>(_screen_size: std::sync::Arc<std::sync::Mutex<(f32, f32)>>, _: F)

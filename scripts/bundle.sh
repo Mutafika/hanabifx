@@ -5,12 +5,12 @@
 #   scripts/bundle.sh --install  # 作って ~/Applications に入れ、 起動し直す
 #
 # なぜ .app か: 素の実行ファイルには bundle id も bundleURL も無く、
-# matcha のような「メニューバーアプリ一覧」 を作る側から見えない。 Accessibility
+# matcha のような「メニューバーアプリ一覧」 を作る側から見えない。 入力監視
 # の許可も起動元のターミナルに付いてしまう。
 #
 # 署名: SIGN_ID が無ければ keychain の Developer ID Application → Apple
 # Development → ad-hoc の順に選ぶ。 証明書で署名すると designated requirement が
-# bundle id + 証明書になり、 作り直しても Accessibility の許可が残る。 ad-hoc は
+# bundle id + 証明書になり、 作り直しても入力監視の許可が残る。 ad-hoc は
 # cdhash 縛りなので作り直すたびに許可が外れる。 Hardened Runtime は公証
 # (notarization) に要るので最初から付けておく。 公証自体はまだしていない。
 set -euo pipefail
@@ -41,7 +41,7 @@ pick_identity() {
 SIGN_ID="${SIGN_ID:-$(pick_identity)}"
 codesign --force --options runtime --timestamp=none --sign "$SIGN_ID" "$APP"
 codesign --verify --strict "$APP"
-[ "$SIGN_ID" = "-" ] && echo "note: ad-hoc 署名 — 作り直すたびに Accessibility の許可が外れる"
+[ "$SIGN_ID" = "-" ] && echo "note: ad-hoc 署名 — 作り直すたびに入力監視の許可が外れる"
 echo "Built $APP ($VERSION)"
 
 if [ "${1:-}" = "--install" ]; then
